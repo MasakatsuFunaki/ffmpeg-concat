@@ -53,6 +53,7 @@ constexpr std::size_t kMaxApexBursts = 24;
 constexpr double kApexBurstHalfWindowSec = 0.20;
 constexpr std::size_t kMaxBurstFrames = 16;
 constexpr double kMinBurstVideoDurationSec = 0.60;
+constexpr std::size_t kMinAdaptiveMidpointSamples = 16;
 
 constexpr std::size_t kHostDecodeBatchSize = 32;
 constexpr std::size_t kWriteDecodeBatchSize = 16;
@@ -109,6 +110,54 @@ struct RankedFrame {
     return std::format("__config__:{}\n", sha256_hex_string(payload));
 }
 
+[[nodiscard]] double dot_embedding_512(
+    const std::array<float, extract::gpu::kStrikeEmbedDim>& a,
+    const std::array<float, extract::gpu::kStrikeEmbedDim>& b) noexcept {
+    double sum = 0.0;
+    for (std::size_t i = 0; i < extract::gpu::kStrikeEmbedDim; ++i) {
+        sum += static_cast<double>(a[i]) * static_cast<double>(b[i]);
+    }
+    return sum;
+}
+
+[[nodiscard]] double compute_video_pos_cos_midpoint(
+    std::span<const extract::gpu::FrameVisualToken> coarse_tokens,
+    const extract::gpu::PreparedQueryGpu& prepared_query) {
+    if (!prepared_query.positive.active ||
+        coarse_tokens.size() < kMinAdaptiveMidpointSamples) {
+        return extract::gpu::kDefaultClipCosMidpoint;
+    }
+
+    std::vector<double> dots;
+    dots.reserve(coarse_tokens.size());
+    for (const auto& tok : coarse_tokens) {
+        if (!tok.valid) {
+            continue;
+        }
+        const double d =
+            dot_embedding_512(tok.sem_embedding, prepared_query.positive.sem_embedding);
+        if (std::isfinite(d)) {
+            dots.push_back(std::clamp(d, -1.0, 1.0));
+        }
+    }
+    if (dots.size() < kMinAdaptiveMidpointSamples) {
+        return extract::gpu::kDefaultClipCosMidpoint;
+    }
+
+    const std::size_t mid = dots.size() / 2U;
+    const auto mid_it = dots.begin() + static_cast<std::ptrdiff_t>(mid);
+    std::ranges::nth_element(dots, mid_it);
+    double median_dot = *mid_it;
+    if ((dots.size() % 2U) == 0U) {
+        const double lower_mid = *std::ranges::max_element(dots.begin(), mid_it);
+        median_dot = 0.5 * (lower_mid + median_dot);
+    }
+
+    return std::clamp(median_dot + extract::gpu::kAdaptiveClipCosMargin,
+                      extract::gpu::kDefaultClipCosMidpoint,
+                      extract::gpu::kAdaptiveClipCosMidpointMax);
+}
+
 void append_scored_tokens(
     std::span<const extract::gpu::FrameVisualToken> tokens,
     std::span<const extract::gpu::StrikeFrameOutput> scores,
@@ -124,6 +173,8 @@ void append_scored_tokens(
         cand.junk_prob = std::clamp(scores[i].junk_prob, 0.0, 1.0);
         cand.embedding = scores[i].embedding;
         cand.valid = true;
+        cand.upper_zncc = tokens[i].upper_zncc;
+        cand.has_upper_zncc = tokens[i].has_upper_zncc;
         out_candidates.push_back(cand);
     }
 }
@@ -186,6 +237,8 @@ void score_host_fallback_on_gpu(av::FrameSampler& sampler,
             cand.junk_prob = std::clamp(gpu_scores[i].junk_prob, 0.0, 1.0);
             cand.embedding = gpu_scores[i].embedding;
             cand.valid = true;
+            cand.upper_zncc = gpu_scores[i].upper_zncc;
+            cand.has_upper_zncc = gpu_scores[i].has_upper_zncc;
             out_candidates.push_back(cand);
         }
     }
@@ -267,6 +320,7 @@ void score_host_fallback_on_gpu(av::FrameSampler& sampler,
     std::vector<ScoredCandidate> candidates;
     candidates.reserve(coarse_timestamps.size() + kMaxApexBursts * kMaxBurstFrames);
 
+    double pos_cos_midpoint = extract::gpu::kDefaultClipCosMidpoint;
     bool used_gpu_scanner = false;
     if (nvdec_open) {
         auto session = gpu_ctx.engine->create_video_session(gpu_ctx.prepared_query);
@@ -286,8 +340,10 @@ void score_host_fallback_on_gpu(av::FrameSampler& sampler,
 
             if (!coarse_tokens.empty()) {
                 core::ScopedProfile score_prof("extract.striking.score");
+                pos_cos_midpoint =
+                    compute_video_pos_cos_midpoint(coarse_tokens, gpu_ctx.prepared_query);
                 const auto coarse_scores = gpu_ctx.engine->score_temporal_sequence(
-                    coarse_tokens, gpu_ctx.prepared_query);
+                    coarse_tokens, gpu_ctx.prepared_query, pos_cos_midpoint);
                 append_scored_tokens(coarse_tokens, coarse_scores, candidates);
                 used_gpu_scanner = !candidates.empty();
             }
@@ -341,7 +397,7 @@ void score_host_fallback_on_gpu(av::FrameSampler& sampler,
             if (!burst_tokens.empty()) {
                 core::ScopedProfile score_prof("extract.striking.score");
                 const auto burst_scores = gpu_ctx.engine->score_temporal_sequence(
-                    burst_tokens, gpu_ctx.prepared_query);
+                    burst_tokens, gpu_ctx.prepared_query, pos_cos_midpoint);
                 append_scored_tokens(burst_tokens, burst_scores, candidates);
             }
         }

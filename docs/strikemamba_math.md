@@ -47,24 +47,24 @@ Score four `2×2` grayscale patches ($HW = 4$; right-column $\Delta_x = 0$ and b
 
 ## 3. Dual-Path Prompt Matching (`512-D` Cosine + Cross-Attention Grounding)
 
-A single whole-frame `512-D` embedding captures overall scene mood, but if `--prompt "crescent moon"` targets an object covering only `4` of `192` patches in a wide landscape, global pooling dilutes its dot product. `StrikeMamba-XL` fuses **Path 1 (Global Semantic Cosine $s_{\text{cos}}$)** between $\ell_2$-normalized `[CLS_sem]` $\hat{v}$ and text `[EOS]` $\hat{t}$ with **Path 2 (8-Head Cross-Attention Patch Grounding $s_{\text{patch}}$)**, where the text `[EOS]` query attends directly over all `192` visual patches ($d_h = 64$):
+A single whole-frame `512-D` embedding captures overall scene mood, but in CLIP-distilled embedding spaces off-prompt video frames cluster around raw cosine `0.00..0.12` while genuine matches sit at `0.18..0.38`, and if `--prompt "crescent moon"` targets an object covering only `4` of `192` patches in a wide landscape, global pooling dilutes its dot product further. `StrikeMamba-XL` maps **Path 1 (Global Semantic Cosine $s_{\text{cos}}$)** between $\ell_2$-normalized `[CLS_sem]` $\hat{v}$ and text `[EOS]` $\hat{t}_{\text{pos}}$ through a **calibrated steep sigmoid** (with an adaptive video-prefix midpoint $\mu_{\text{pos}}$ across Stage 1 and Stage 2 that de-biases shared video-wide domain terms) and fuses it with **Path 2 (8-Head Cross-Attention Patch Grounding $s_{\text{patch}}$)** over all `192` visual patches ($d_h = 64$):
 
-$$s_{\text{cos}} = \operatorname{clamp}\!\left(\frac{\hat{v}\cdot\hat{t} + 1}{2},\; 0,\; 1\right), \qquad \alpha = \operatorname{softmax}\!\left(\frac{QK^\top}{\sqrt{d_h}}\right), \qquad s_{\text{patch}} = \sigma\!\big(W_s(\alpha V) + b_s\big)$$
+$$s_{\text{cos}} = \sigma\!\Big(18 \cdot \big(\hat{v}\cdot\hat{t}_{\text{pos}} - \mu_{\text{pos}}\big)\Big), \qquad \alpha = \operatorname{softmax}\!\left(\frac{QK^\top}{\sqrt{d_h}}\right), \qquad s_{\text{patch}} = \sigma\!\big(W_s(\alpha V) + b_s\big)$$
 
-$$\text{pos\_match} = 0.55\,s_{\text{cos}} + 0.45\,s_{\text{patch}}$$
+$$\mu_{\text{pos}} = \begin{cases} \operatorname{clamp}\!\big(\operatorname{median}(\hat{v}\cdot\hat{t}_{\text{pos}}) + 0.03,\; 0.14,\; 0.24\big) & (N_{\text{coarse}} \ge 16) \\ 0.14 & (\text{single frame / } N_{\text{coarse}} < 16) \end{cases}, \qquad \text{pos\_match} = 0.75\,s_{\text{cos}} + 0.25\,s_{\text{patch}}$$
 
-### Pen-and-Paper #2 — 2D Cosine & 2-Patch Softmax Lock-On
+### Pen-and-Paper #2 — Calibrated 2D Cosine Sigmoid & 2-Patch Softmax Lock-On
 
-Let prompt `"moon"` be unit vector $\hat{t} = (1, 0)$.
-1. Compute $s_{\text{cos}}$ for night-sky frame $\hat{v}_1 = (0.8, 0.6)$ vs. indoor cafe $\hat{v}_2 = (0, 1)$.
+Let prompt `"moon"` be unit vector $\hat{t}_{\text{pos}} = (1, 0)$ at single-frame midpoint $\mu_{\text{pos}} = 0.14$.
+1. Compute calibrated $s_{\text{cos}}$ for realistic CLIP-regime night-sky match $\hat{v}_1 = (0.28, 0.96)$ ($0.28^2 + 0.96^2 = 1$) vs. orthogonal indoor cafe $\hat{v}_2 = (0, 1)$, using $e^{2.52} \approx 12.4286$.
 2. Suppose query $q = (2, 0)$ ($\sqrt{d_h} = 1$) scans two patches in Frame 1: dark trees $k_1 = (0, 1)$ and a tiny moon patch $k_2 = (1, 0)$. Using $e^0 = 1$ and $e^2 \approx 7.4$, what fraction of attention $\alpha_2$ locks onto the moon patch?
 
 <details>
 <summary>Work out the numbers (click to check)</summary>
 
-1. **Global Cosine:**
-   - Frame 1: $\hat{v}_1 \cdot \hat{t} = 0.8(1) + 0.6(0) = 0.8 \implies s_{\text{cos}}^{(1)} = \frac{0.8 + 1}{2} = \mathbf{0.90}$.
-   - Frame 2: $\hat{v}_2 \cdot \hat{t} = 0(1) + 1(0) = 0.0 \implies s_{\text{cos}}^{(2)} = \frac{0 + 1}{2} = \mathbf{0.50}$.
+1. **Calibrated Global Cosine Sigmoid:**
+   - Frame 1: $\hat{v}_1 \cdot \hat{t}_{\text{pos}} = 0.28(1) + 0.96(0) = 0.28 \implies z_1 = 18(0.28 - 0.14) = +2.52 \implies s_{\text{cos}}^{(1)} = \frac{e^{2.52}}{1 + e^{2.52}} \approx \frac{12.4286}{13.4286} \approx \mathbf{0.926}$.
+   - Frame 2: $\hat{v}_2 \cdot \hat{t}_{\text{pos}} = 0(1) + 1(0) = 0.00 \implies z_2 = 18(0.00 - 0.14) = -2.52 \implies s_{\text{cos}}^{(2)} = \frac{1}{1 + e^{2.52}} \approx \frac{1}{13.4286} \approx \mathbf{0.074}$ (**$12.4\times$ separation** vs. barely $0.64$ vs. $0.50$ under uncalibrated $(\cos+1)/2$!).
 2. **Patch Softmax Grounding:**
    - Logits: $q \cdot k_1 = 2(0) + 0(1) = 0$, while $q \cdot k_2 = 2(1) + 0(0) = 2$.
    - Softmax weight on moon patch: $\alpha_2 = \frac{e^2}{e^0 + e^2} \approx \frac{7.4}{1 + 7.4} = \frac{7.4}{8.4} \approx \mathbf{0.88}$ (**88%** of attention focuses directly on the tiny moon patch!).
@@ -102,36 +102,36 @@ Trace 1D state recurrence $h_t = 0.5\,h_{t-1} + x_t$ (starting from $h_0 = 0$) *
 
 ### 5A. Multiplicative `[0, 100]` Scoring (`compute_final_score`)
 
-Additive sums let a bright pause menu or credits screen sneak into the top ranks if its background looks pretty. `compute_final_score` (`src/extract/gpu/strikemamba_cuda.cpp`) uses **multiplicative clean and negative-prompt gates** so junk frames (`junk_prob` near `1`) or excluded concepts (`--negative-prompt`) collapse toward zero:
+Additive sums let a bright pause menu sneak into the top ranks if its background looks pretty, or let an off-prompt high-contrast explosion outrank a soft/pastel frame that actually matches `--prompt`. `compute_final_score` (`src/extract/gpu/strikemamba_cuda.cpp`) uses **multiplicative clean, relevance-appeal, and negative-prompt gates** so junk frames (`junk_prob` near `1`), off-prompt frames (`pos_match` near `0`), or excluded concepts (`--negative-prompt`) collapse toward zero while visual appeal acts strictly as a tie-breaker among matches:
 
 $$\begin{aligned}
 \text{clean\_gate} &= 1 - 0.90 \cdot \text{junk\_prob}, & \text{appeal} &= 0.65 \cdot \text{aesthetic} + 0.35 \cdot \text{climax} \\
-\text{pos\_match} &= 0.55 \cdot s_{\text{cos}} + 0.45 \cdot s_{\text{patch}}, & \text{rel} &= \begin{cases} 0.78 \cdot \text{pos\_match} + 0.22 \cdot \text{appeal} & (\texttt{--prompt}\text{ active}) \\ \text{appeal} & (\text{no prompt}) \end{cases} \\
+\text{pos\_match} &= 0.75 \cdot s_{\text{cos}} + 0.25 \cdot s_{\text{patch}}, & \text{rel} &= \begin{cases} \text{pos\_match} \cdot \big(0.82 + 0.18 \cdot \text{appeal}\big) & (\texttt{--prompt}\text{ active}) \\ \text{appeal} & (\text{no prompt}) \end{cases} \\
 \text{neg\_gate} &= 1 - 0.85 \cdot s_{\text{neg}} \;\;(\text{or } 1.0\text{ if inactive}), & \text{score} &= \operatorname{clamp}\!\big(100 \cdot \text{clean\_gate} \cdot \text{rel} \cdot \text{neg\_gate},\; 0,\; 100\big)
 \end{aligned}$$
 
-*(When `--negative-prompt` is active, $s_{\text{neg}} = \operatorname{clamp}(0.60\,(\hat{v}\cdot\hat{t}_{\text{neg}}) + 0.40\,(2 s_{\text{patch,neg}} - 1),\; 0,\; 1)$.)*
+*(When `--negative-prompt` is active, $s_{\text{neg,cos}} = \sigma\!\big(18 \cdot (\hat{v}\cdot\hat{t}_{\text{neg}} - 0.16)\big)$ and $s_{\text{neg}} = s_{\text{neg,cos}} \cdot \big(0.75 + 0.25\,s_{\text{patch,neg}}\big)$, so anti-aligned negative prompts with $s_{\text{neg,cos}} \approx 0$ incur zero false penalty even if $s_{\text{patch,neg}} > 0$.)*
 
 #### Pen-and-Paper #4 — Clean Moon vs. Pause Menu vs. Off-Prompt Frame
 
 With `--prompt "moon"` (no negative prompt, so $\text{neg\_gate} = 1.0$) and `aesthetic = 0.80`, `climax = 0.80` on all three frames, compute `score` for:
 1. **Clean Moon:** `junk = 0.0`, $s_{\text{cos}} = 0.90$, $s_{\text{patch}} = 0.90$.
 2. **Pause Menu Over Moon:** `junk = 1.0`, $s_{\text{cos}} = 0.90$, $s_{\text{patch}} = 0.90$.
-3. **Clean Non-Moon Cafe:** `junk = 0.0`, $s_{\text{cos}} = 0.50$, $s_{\text{patch}} = 0.00$.
+3. **Clean Non-Moon Cafe:** `junk = 0.0`, $s_{\text{cos}} = 0.08$, $s_{\text{patch}} = 0.00$.
 
 <details>
 <summary>Work out the numbers (click to check)</summary>
 
-First, $\text{appeal} = 0.65(0.80) + 0.35(0.80) = \mathbf{0.80}$ for all three frames.
-1. **Clean Moon:** $\text{clean\_gate} = 1.0$, $\text{pos\_match} = 0.55(0.90)+0.45(0.90) = 0.90$, $\text{rel} = 0.78(0.90)+0.22(0.80) = 0.702 + 0.176 = 0.878 \implies \text{score} = \mathbf{87.8}$.
-2. **Pause Menu:** Same $\text{rel} = 0.878$, but $\text{clean\_gate} = 1 - 0.90(1.0) = 0.10 \implies \text{score} = 100(0.10)(0.878) = \mathbf{8.78}$ *(crushed $10\times$!)*.
-3. **Non-Moon Cafe:** $\text{clean\_gate} = 1.0$, $\text{pos\_match} = 0.55(0.50) + 0 = 0.275$, $\text{rel} = 0.78(0.275) + 0.22(0.80) = 0.2145 + 0.176 = 0.3905 \implies \text{score} = \mathbf{39.05}$.
+First, $\text{appeal} = 0.65(0.80) + 0.35(0.80) = \mathbf{0.80}$ and the relevance-gated appeal factor is $0.82 + 0.18(0.80) = 0.82 + 0.144 = \mathbf{0.964}$ on all three frames.
+1. **Clean Moon:** $\text{clean\_gate} = 1.0$, $\text{pos\_match} = 0.75(0.90)+0.25(0.90) = 0.90$, $\text{rel} = 0.90 \times 0.964 = 0.8676 \implies \text{score} = \mathbf{86.76}$.
+2. **Pause Menu:** Same $\text{rel} = 0.8676$, but $\text{clean\_gate} = 1 - 0.90(1.0) = 0.10 \implies \text{score} = 100(0.10)(0.8676) = \mathbf{8.676}$ *(crushed $10\times$!)*.
+3. **Non-Moon Cafe:** $\text{clean\_gate} = 1.0$, $\text{pos\_match} = 0.75(0.08) + 0 = 0.06$, $\text{rel} = 0.06 \times 0.964 = 0.05784 \implies \text{score} = \mathbf{5.784}$ *(crushed $15\times$ below the Clean Moon despite identical `0.80` visual appeal!)*.
 
 </details>
 
 ### 5B. Greedy Cholesky `MAP-DPP` Diversity (Parallelepiped Volume)
 
-Sorting purely by `score` would fill a 16-tile `--mosaic` with 16 nearly identical frames from the same 2-second moon shot. `select_map_dpp_cholesky` (`src/extract/striking_frame_extractor.cpp`) models the top $M \le 600$ candidates as a **Determinantal Point Process** with quality $q_i = \exp(3.0 \cdot \text{score}_i / 100)$, PSD similarity $S_{ij} = (1 - 10^{-4})\tfrac{1 + \hat{v}_i\cdot\hat{v}_j}{2} + 10^{-4}\delta_{ij}$, and a hard cosine ceiling $\hat{v}_i \cdot \hat{v}_j < 0.88$:
+Sorting purely by `score` would fill a 16-tile `--mosaic` with 16 nearly identical frames from the same 2-second moon shot or static-background visual-novel dialogue hold. `select_striking_frames` (`src/extract/striking_selection.cpp`) builds a two-pass scene-diverse pool ($M \le 600$) and runs a **Determinantal Point Process** with quality $q_i = \exp(T \cdot \text{score}_i / 100)$, PSD similarity $S_{ij} = (1 - 10^{-4})\tfrac{1 + \hat{v}_i\cdot\hat{v}_j}{2} + 10^{-4}\delta_{ij}$, a mode-calibrated Pass-1 semantic cosine ceiling ($T = 3.0,\; \hat{v}_i \cdot \hat{v}_j < 0.88$ up to `100` chronological frames for unprompted `--image-detect`; $T = 8.5,\; \hat{v}_i \cdot \hat{v}_j < 0.91$ up to `32` score-ranked frames for `--prompt`), an upper-$2/3$ `6×16` luma Zero-Mean Normalized Cross-Correlation (`ZNCC < 0.94`) guard that suppresses static-background dialogue-box toggles and affine fades, and a reachable Pass-2 temporal backfill ($|\Delta t| \ge 2.0\text{ s}$, ranked strictly after all Pass-1 distinct scenes) when a stationary-camera clip has fewer distinct scenes than requested mosaic tiles:
 
 $$L_{ij} = q_i\, q_j\, S_{ij}, \qquad S^* = \arg\max_{|S| \le K} \log\det(L_S), \qquad e_i = \frac{L_{i, j^*} - \langle c_i, c_{j^*}\rangle}{\sqrt{d_{j^*}^2}}, \qquad d_i^2 \leftarrow \max\!\big(0,\; d_i^2 - e_i^2\big)$$
 
@@ -163,11 +163,11 @@ Compare the squared parallelogram area for a **near-duplicate frame ($c = 0.9$)*
 | :--- | :--- | :--- | :--- |
 | **Lazy Model Bundle** | `FFMS v2` FP16 (`~153 MB` `.rdata` in `<install>/strikemamba_model.dll`) | `extract.exe` stays `~38 MB`; zero load cost unless needed | `src/extract/embedded_striking_model.cpp` |
 | **Stage 1 Coarse Sweep** | `<= 2,500` steps, `Δt >= 0.25 s`, `±0.48 Δt` I-frame snap | Skips inter-frame GOP decode in `NVDEC` VRAM | `src/extract/striking_frame_extractor.cpp` |
-| **Stage 2 Micro-Bursts** | Top-`24` peaks (`junk < 0.80`, `>= 0.45 s` gap), `±0.20 s` (`<= 16` frames) | Native-FPS apex precision around fast motion | `src/extract/striking_frame_extractor.cpp` |
+| **Stage 2 Micro-Bursts** | Top-`24` peaks (`junk < 0.80`, `>= 0.45 s` gap, `cos < 0.91`, `ZNCC < 0.94`), `±0.20 s` (`<= 16` frames) | Native-FPS apex precision without static-hold starvation | `src/extract/striking_frame_extractor.cpp` |
 | **AnyRes + Foveated ViT** | `144` global (`256×144`) + Top-`48` fovea (`512×288`) + `2` `[CLS]` = `194×512` | **3× fewer patches**, **9× fewer** $O(N^2)$ attention pairs | `tools/train_striking_model/student_arch.py` |
-| **Prompt Grounding** | `6`-layer `16,384` WordPiece + `512-D` cosine + `8`-head Cross-Attention | Finds both whole-scene mood and `4`-patch small targets | `src/extract/gpu/strikemamba_cuda.cpp` |
+| **Prompt Grounding** | `6`-layer `16,384` WordPiece + calibrated CLIP $\sigma(18(\cos - \mu_{\text{pos}}))$ + `8`-head Cross-Attention | Adaptive $\mu_{\text{pos}} \in [0.14, 0.24]$ + `4`-patch small-target lock-on | `src/extract/gpu/strikemamba_cuda.cpp` |
 | **Bi-Mamba Temporal SSM** | `4` layers (`d_in = 1024`, `d_state = 16`), forward + backward scan | **$O(T)$ linear time** sharp climax vs. pan-blur separation | `src/extract/gpu/strikemamba_cuda.cpp` |
-| **Cholesky `MAP-DPP`** | Pool `M <= 600`, $q_i = e^{3\cdot\text{score}_i/100}$, hard cap $\hat{v}_i\cdot\hat{v}_j < 0.88$ | **$O(K^2 M)$** diversity without $O(K^3)$ determinant recompute | `src/extract/striking_frame_extractor.cpp` |
+| **Cholesky `MAP-DPP`** | Pool `M <= 600`, $q_i = e^{T\cdot\text{score}_i/100}$ ($T = 3.0 / 8.5$), `< 0.88` / `< 0.91` + upper `ZNCC < 0.94`, Pass-2 `>= 2.0 s` | **$O(K^2 M)$** diversity + dialogue-box dedup + stationary-clip backfill | `src/extract/striking_selection.cpp` |
 
 ```bash
 # Unsupervised striking-frame detection + contact-sheet mosaic

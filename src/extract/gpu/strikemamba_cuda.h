@@ -28,6 +28,13 @@ inline constexpr std::size_t kStrikeFoveaTopK = 48;         // Top-48 high-detai
 inline constexpr std::size_t kStrikeVisPatchTokens = kStrikeGlobalPatches + kStrikeFoveaTopK;  // 192
 inline constexpr std::size_t kStrikeVisTotalTokens = 2 + kStrikeVisPatchTokens;                // 194
 inline constexpr std::size_t kStrikeMambaStateDim = 16;
+inline constexpr std::size_t kStrikeUpperSigRows = 6;   // Top 6 of 9 rows (upper 2/3 above subtitles/dialogue boxes)
+inline constexpr std::size_t kStrikeUpperSigCols = 16;  // 16 horizontal 16x16 luma cells across 256x144 canvas
+inline constexpr std::size_t kStrikeUpperSigDim = kStrikeUpperSigRows * kStrikeUpperSigCols;   // 96
+
+inline constexpr double kDefaultClipCosMidpoint = 0.14;
+inline constexpr double kAdaptiveClipCosMidpointMax = 0.24;
+inline constexpr double kAdaptiveClipCosMargin = 0.03;
 
 struct StrikeMambaConfig {
     std::uint32_t d_model = 512;          // Multiple of 16 in [64, 1024], d_model == n_heads * 64
@@ -128,6 +135,8 @@ struct FrameVisualToken {
     float pos_patch_score = 0.0f;                        // Cross-attn score in [0,1] if positive.active
     float neg_patch_score = 0.0f;                        // Cross-attn score in [0,1] if negative.active
     bool valid = false;
+    std::array<float, kStrikeUpperSigDim> upper_zncc{};  // Zero-mean unit-L2 upper-2/3 luma layout [96]
+    bool has_upper_zncc = false;
 };
 
 struct StrikeFrameOutput {
@@ -137,6 +146,8 @@ struct StrikeFrameOutput {
     double junk_prob = 0.0;                              // [0, 1]
     std::array<float, kStrikeEmbedDim> embedding{};      // Unit L2-normalized [512]
     bool valid = false;
+    std::array<float, kStrikeUpperSigDim> upper_zncc{};  // Zero-mean unit-L2 upper-2/3 luma layout [96]
+    bool has_upper_zncc = false;
 };
 
 struct HostImageView {
@@ -219,7 +230,8 @@ public:
     // [log1p(dt_prev_sec), log1p(dt_next_sec)] from consecutive timestamp_sec values).
     [[nodiscard]] std::vector<StrikeFrameOutput> score_temporal_sequence(
         std::span<const FrameVisualToken> sequence,
-        const PreparedQueryGpu& query) const noexcept;
+        const PreparedQueryGpu& query,
+        double pos_cos_midpoint = kDefaultClipCosMidpoint) const noexcept;
 
 private:
     struct Impl;

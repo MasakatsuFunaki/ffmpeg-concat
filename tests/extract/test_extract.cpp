@@ -1928,3 +1928,171 @@ TEST(ExtractAppTest, BilingualNeuralExtractTextAndExplicitModelOverrideParity) {
         explicit_out / video.stem() / "text", ".jpg", "text_");
     EXPECT_EQ(explicit_crops.size(), default_crops.size());
 }
+
+TEST(ExtractAppTest, PromptSemanticRetrievalAndNegativePromptSuppressionAcrossDistinctScenes) {
+    constexpr int kFps = 10;
+    constexpr int kWidth = 640;
+    constexpr int kHeight = 360;
+
+    const test_support::ScopedTempDir sandbox("extract_prompt_semantic_ct");
+    std::vector<cv::Mat> frames;
+    frames.reserve(60);
+
+    // Sparse non-monotonic multi-scene clip (6.0s @ 10fps = 60 frames, >= 16 coarse samples @ 0.25s):
+    //   [0..14]  t=0.0..1.5s: dark starry night sky with glowing white full moon disc at (320, 128, r=58)
+    //   [15..29] t=1.5..3.0s: bright sunny blue sky over green meadow & pine trees
+    //   [30..44] t=3.0..4.5s: intense blazing red-orange fire flames on dark hearth
+    //   [45..59] t=4.5..6.0s: second night-sky moon hold (tests duplicate-scene suppression too)
+    for (int f = 0; f < 60; ++f) {
+        cv::Mat img(kHeight, kWidth, CV_8UC3);
+        const bool is_moon_scene = (f < 15) || (f >= 45);
+        const bool is_meadow_scene = (f >= 15) && (f < 30);
+
+        if (is_moon_scene) {
+            img.setTo(cv::Scalar(24, 14, 10));
+            for (int s = 0; s < 45; ++s) {
+                const int sx = (s * 137 + 29) % kWidth;
+                const int sy = (s * 83 + 17) % (kHeight - 90);
+                cv::circle(img, cv::Point(sx, sy), (s % 3 == 0) ? 2 : 1,
+                           cv::Scalar(235, 235, 245), cv::FILLED, cv::LINE_AA);
+            }
+            cv::circle(img, cv::Point(320, 128), 72, cv::Scalar(70, 65, 55), cv::FILLED, cv::LINE_AA);
+            cv::circle(img, cv::Point(320, 128), 58, cv::Scalar(242, 248, 252), cv::FILLED, cv::LINE_AA);
+            cv::circle(img, cv::Point(304, 114), 10, cv::Scalar(212, 218, 224), cv::FILLED, cv::LINE_AA);
+            cv::circle(img, cv::Point(338, 142), 8, cv::Scalar(216, 220, 226), cv::FILLED, cv::LINE_AA);
+            // Dark tree horizon silhouette
+            cv::rectangle(img, cv::Rect(0, 292, kWidth, 68), cv::Scalar(8, 8, 8), cv::FILLED);
+        } else if (is_meadow_scene) {
+            // Daytime blue sky + sunny green hills & trees
+            cv::rectangle(img, cv::Rect(0, 0, kWidth, 195), cv::Scalar(235, 185, 95), cv::FILLED);
+            cv::rectangle(img, cv::Rect(0, 195, kWidth, 165), cv::Scalar(55, 165, 65), cv::FILLED);
+            for (int t = 0; t < 7; ++t) {
+                const int tx = 55 + t * 88;
+                const std::array<cv::Point, 3> crown{{
+                    cv::Point(tx, 120),
+                    cv::Point(tx - 34, 225),
+                    cv::Point(tx + 34, 225),
+                }};
+                cv::fillConvexPoly(img, crown.data(), 3, cv::Scalar(36, 125, 42), cv::LINE_AA);
+            }
+        } else {
+            // Blazing red/orange/yellow fire scene
+            img.setTo(cv::Scalar(16, 24, 110));
+            for (int k = 0; k < 11; ++k) {
+                const int fx = 50 + k * 54 + ((f + k) % 3) * 4;
+                const int fh = 85 + ((k * 37 + f * 5) % 95);
+                const std::array<cv::Point, 3> outer_flame{{
+                    cv::Point(fx, kHeight - 20 - fh),
+                    cv::Point(fx - 44, kHeight - 10),
+                    cv::Point(fx + 44, kHeight - 10),
+                }};
+                cv::fillConvexPoly(img, outer_flame.data(), 3, cv::Scalar(20, 75, 245), cv::LINE_AA);
+                const std::array<cv::Point, 3> inner_flame{{
+                    cv::Point(fx, kHeight - 15 - (fh * 2) / 3),
+                    cv::Point(fx - 24, kHeight - 10),
+                    cv::Point(fx + 24, kHeight - 10),
+                }};
+                cv::fillConvexPoly(img, inner_flame.data(), 3, cv::Scalar(45, 205, 255), cv::LINE_AA);
+            }
+        }
+        frames.push_back(std::move(img));
+    }
+
+    const fs::path video = sandbox.child("multi_scene_prompt_ct.mp4");
+    ASSERT_TRUE(encode_ct_frames_to_mp4(sandbox, "prompt_semantic_ct", frames, kFps, video));
+    const test_support::FileSnapshot video_snap(video);
+    const std::string in_arg = test_support::path_to_utf8(video);
+    const cv::Size expected_size{kWidth, kHeight};
+
+    const auto is_moon_rank1 = [](const cv::Mat& bgr) noexcept {
+        const cv::Scalar moon_center = cv::mean(bgr(cv::Rect(285, 93, 70, 70)));
+        const cv::Scalar night_corner = cv::mean(bgr(cv::Rect(16, 16, 80, 80)));
+        const double center_luma = (moon_center[0] + moon_center[1] + moon_center[2]) / 3.0;
+        const double corner_luma = (night_corner[0] + night_corner[1] + night_corner[2]) / 3.0;
+        return center_luma > 180.0 && corner_luma < 65.0;
+    };
+    const auto is_meadow_rank1 = [](const cv::Mat& bgr) noexcept {
+        const cv::Scalar sky = cv::mean(bgr(cv::Rect(40, 25, 160, 80)));
+        const cv::Scalar grass = cv::mean(bgr(cv::Rect(40, 245, 560, 90)));
+        return sky[0] > 170.0 && sky[0] > sky[2] + 60.0 && grass[1] > 110.0 && grass[1] > grass[2] + 35.0;
+    };
+
+    // 1. Positive prompt targeting the glowing full moon ranks the night-sky moon scene #1.
+    const fs::path out_moon = sandbox.child("out_moon");
+    const int rc_moon = test_support::run_tool_app<ExtractApp>({
+        "extract",
+        "-i", in_arg,
+        "-o", test_support::path_to_utf8(out_moon),
+        "--prompt", "glowing white full moon in dark night sky",
+        "--mosaic", "2", "1",
+    });
+    if (!FrameScorer::is_gpu_available()) {
+        EXPECT_EQ(rc_moon, 1);
+        EXPECT_FALSE(has_any_files_recursively(out_moon));
+        EXPECT_TRUE(video_snap.is_unchanged());
+        GTEST_SKIP() << "NVIDIA CUDA GPU (SM >= 8.0) unavailable; fail-fast exit=1 verified";
+    }
+    ASSERT_EQ(rc_moon, 0);
+    const auto moon_striking =
+        collect_verified_striking_frames(out_moon / video.stem() / "detect", expected_size);
+    ASSERT_GE(moon_striking.size(), 2u);
+    const cv::Mat moon_top1 = decode_verified_jpeg(moon_striking.front(), expected_size);
+    ASSERT_FALSE(moon_top1.empty());
+    EXPECT_TRUE(is_moon_rank1(moon_top1))
+        << "Expected --prompt 'glowing white full moon in dark night sky' to rank moon scene #1";
+
+    // 2. Positive prompt targeting green meadow & blue sky switches rank #1 to the meadow scene.
+    const fs::path out_meadow = sandbox.child("out_meadow");
+    ASSERT_EQ(test_support::run_tool_app<ExtractApp>({
+                  "extract",
+                  "-i", in_arg,
+                  "-o", test_support::path_to_utf8(out_meadow),
+                  "--prompt", "green grass meadow and pine trees under blue daytime sky",
+              }),
+              0);
+    const auto meadow_striking =
+        collect_verified_striking_frames(out_meadow / video.stem() / "detect", expected_size);
+    ASSERT_GE(meadow_striking.size(), 2u);
+    const cv::Mat meadow_top1 = decode_verified_jpeg(meadow_striking.front(), expected_size);
+    ASSERT_FALSE(meadow_top1.empty());
+    EXPECT_TRUE(is_meadow_rank1(meadow_top1))
+        << "Expected --prompt 'green grass meadow and pine trees under blue daytime sky' to rank meadow #1";
+
+    // 3. Negative prompt "--negative-prompt 'glowing white full moon in dark night sky'" suppresses
+    //    the moon scene out of rank #1 even when unprompted/broadly prompted.
+    const fs::path out_neg_moon = sandbox.child("out_neg_moon");
+    ASSERT_EQ(test_support::run_tool_app<ExtractApp>({
+                  "extract",
+                  "-i", in_arg,
+                  "-o", test_support::path_to_utf8(out_neg_moon),
+                  "--negative-prompt", "glowing white full moon in dark night sky",
+              }),
+              0);
+    const auto neg_moon_striking =
+        collect_verified_striking_frames(out_neg_moon / video.stem() / "detect", expected_size);
+    ASSERT_GE(neg_moon_striking.size(), 2u);
+    // In --negative-prompt standalone (unprompted ordering is chronological), or with a broad prompt:
+    // verify with broad positive prompt + negative moon prompt that rank #1 is NOT the moon scene!
+    const fs::path out_broad_minus_moon = sandbox.child("out_broad_minus_moon");
+    ASSERT_EQ(test_support::run_tool_app<ExtractApp>({
+                  "extract",
+                  "-i", in_arg,
+                  "-o", test_support::path_to_utf8(out_broad_minus_moon),
+                  "--prompt", "outdoor nature sky or fire landscape",
+                  "--negative-prompt", "glowing white full moon in dark night sky",
+              }),
+              0);
+    const auto suppressed_striking = collect_verified_striking_frames(
+        out_broad_minus_moon / video.stem() / "detect", expected_size);
+    ASSERT_GE(suppressed_striking.size(), 2u);
+    const cv::Mat suppressed_top1 = decode_verified_jpeg(suppressed_striking.front(), expected_size);
+    ASSERT_FALSE(suppressed_top1.empty());
+    EXPECT_FALSE(is_moon_rank1(suppressed_top1))
+        << "Expected --negative-prompt 'glowing white full moon in dark night sky' to demote moon scene out of rank #1";
+
+    expect_no_stray_temp_dirs(out_moon);
+    expect_no_stray_temp_dirs(out_meadow);
+    expect_no_stray_temp_dirs(out_neg_moon);
+    expect_no_stray_temp_dirs(out_broad_minus_moon);
+    EXPECT_TRUE(video_snap.is_unchanged());
+}

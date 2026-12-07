@@ -69,6 +69,78 @@ namespace {
         sign | (static_cast<std::uint32_t>(out_exp) << 10U) | (mant >> 13U));
 }
 
+constexpr double kClipCosScale = 18.0;
+constexpr double kNegCosMidpoint = 0.16;
+constexpr double kNegCosScale = 18.0;
+constexpr double kSigmoidClamp = 60.0;
+constexpr double kJunkPenaltyWeight = 0.90;
+constexpr double kAestheticWeight = 0.65;
+constexpr double kClimaxWeight = 0.35;
+constexpr double kPosCosWeight = 0.75;
+constexpr double kPosPatchWeight = 0.25;
+constexpr double kPromptAppealBase = 0.82;
+constexpr double kPromptAppealWeight = 0.18;
+constexpr double kNegCosBaseWeight = 0.75;
+constexpr double kNegPatchBoostWeight = 0.25;
+constexpr double kNegMaxPenalty = 0.85;
+
+constexpr std::size_t kLumaCanvasWidth = 256;
+constexpr std::size_t kLumaCellSize = 16;
+constexpr std::size_t kUpperLumaRows = kStrikeUpperSigRows * kLumaCellSize;      // 96
+constexpr std::size_t kUpperLumaFloats = kUpperLumaRows * kLumaCanvasWidth;       // 24,576
+constexpr double kInvLumaCellPixels = 1.0 / static_cast<double>(kLumaCellSize * kLumaCellSize);
+constexpr double kMinUpperZnccNorm = 1.0e-3;
+
+[[nodiscard]] bool compute_upper_luma_zncc_96(
+    std::span<const float> top_luma,
+    std::array<float, kStrikeUpperSigDim>& out_sig) noexcept {
+    out_sig.fill(0.0f);
+    if (top_luma.size() < kUpperLumaFloats) {
+        return false;
+    }
+
+    std::array<double, kStrikeUpperSigDim> cells{};
+    double cell_sum = 0.0;
+    for (std::size_t gr = 0; gr < kStrikeUpperSigRows; ++gr) {
+        const std::size_t base_y = gr * kLumaCellSize;
+        for (std::size_t gc = 0; gc < kStrikeUpperSigCols; ++gc) {
+            const std::size_t base_x = gc * kLumaCellSize;
+            double acc = 0.0;
+            for (std::size_t dy = 0; dy < kLumaCellSize; ++dy) {
+                const float* row = &top_luma[(base_y + dy) * kLumaCanvasWidth + base_x];
+                for (std::size_t dx = 0; dx < kLumaCellSize; ++dx) {
+                    const double px = static_cast<double>(row[dx]);
+                    if (!std::isfinite(px)) {
+                        return false;
+                    }
+                    acc += px;
+                }
+            }
+            const double mean_px = acc * kInvLumaCellPixels;
+            cells[gr * kStrikeUpperSigCols + gc] = mean_px;
+            cell_sum += mean_px;
+        }
+    }
+
+    const double mean_cell = cell_sum / static_cast<double>(kStrikeUpperSigDim);
+    double sum_sq = 0.0;
+    for (double& v : cells) {
+        v -= mean_cell;
+        sum_sq += v * v;
+    }
+
+    const double norm = std::sqrt(sum_sq);
+    if (!std::isfinite(norm) || norm <= kMinUpperZnccNorm) {
+        return false;
+    }
+
+    const double inv_norm = 1.0 / norm;
+    for (std::size_t i = 0; i < kStrikeUpperSigDim; ++i) {
+        out_sig[i] = static_cast<float>(cells[i] * inv_norm);
+    }
+    return true;
+}
+
 [[nodiscard]] double dot_product_512(const std::array<float, kStrikeEmbedDim>& a,
                                      const std::array<float, kStrikeEmbedDim>& b) noexcept {
     double sum = 0.0;
@@ -78,6 +150,14 @@ namespace {
     return sum;
 }
 
+[[nodiscard]] double calibrated_sigmoid(double value, double midpoint, double scale) noexcept {
+    if (!std::isfinite(value)) {
+        return 0.0;
+    }
+    const double z = std::clamp((value - midpoint) * scale, -kSigmoidClamp, kSigmoidClamp);
+    return 1.0 / (1.0 + std::exp(-z));
+}
+
 [[nodiscard]] StrikeFrameOutput compute_final_score(
     double aesthetic,
     double climax,
@@ -85,30 +165,39 @@ namespace {
     const std::array<float, kStrikeEmbedDim>& v_sem,
     float pos_patch_score,
     float neg_patch_score,
-    const PreparedQueryGpu& query) noexcept {
-    aesthetic = std::clamp(aesthetic, 0.0, 1.0);
-    climax = std::clamp(climax, 0.0, 1.0);
-    junk_prob = std::clamp(junk_prob, 0.0, 1.0);
+    const PreparedQueryGpu& query,
+    double pos_cos_midpoint = kDefaultClipCosMidpoint) noexcept {
+    aesthetic = std::isfinite(aesthetic) ? std::clamp(aesthetic, 0.0, 1.0) : 0.0;
+    climax = std::isfinite(climax) ? std::clamp(climax, 0.0, 1.0) : 0.0;
+    junk_prob = std::isfinite(junk_prob) ? std::clamp(junk_prob, 0.0, 1.0) : 1.0;
 
-    const double clean_gate = 1.0 - 0.90 * junk_prob;
-    const double visual_appeal = 0.65 * aesthetic + 0.35 * climax;
+    const double clean_gate = 1.0 - kJunkPenaltyWeight * junk_prob;
+    const double visual_appeal = kAestheticWeight * aesthetic + kClimaxWeight * climax;
 
     double rel = visual_appeal;
     if (query.positive.active) {
-        const double s_cos =
-            std::clamp((dot_product_512(v_sem, query.positive.sem_embedding) + 1.0) * 0.5, 0.0, 1.0);
-        const double pos_match = 0.55 * s_cos + 0.45 * std::clamp(static_cast<double>(pos_patch_score), 0.0, 1.0);
-        rel = 0.78 * pos_match + 0.22 * visual_appeal;
+        const double eff_midpoint = std::isfinite(pos_cos_midpoint)
+                                        ? std::clamp(pos_cos_midpoint, -1.0, 1.0)
+                                        : kDefaultClipCosMidpoint;
+        const double dot_pos = dot_product_512(v_sem, query.positive.sem_embedding);
+        const double s_cos = calibrated_sigmoid(dot_pos, eff_midpoint, kClipCosScale);
+        const double raw_pos_patch = static_cast<double>(pos_patch_score);
+        const double s_patch =
+            std::isfinite(raw_pos_patch) ? std::clamp(raw_pos_patch, 0.0, 1.0) : 0.0;
+        const double pos_match = kPosCosWeight * s_cos + kPosPatchWeight * s_patch;
+        rel = pos_match * (kPromptAppealBase + kPromptAppealWeight * visual_appeal);
     }
 
     double neg_gate = 1.0;
     if (query.negative.active) {
         const double dot_neg = dot_product_512(v_sem, query.negative.sem_embedding);
-        const double s_neg = std::clamp(
-            0.60 * dot_neg + 0.40 * (2.0 * std::clamp(static_cast<double>(neg_patch_score), 0.0, 1.0) - 1.0),
-            0.0,
-            1.0);
-        neg_gate = 1.0 - 0.85 * s_neg;
+        const double s_neg_cos = calibrated_sigmoid(dot_neg, kNegCosMidpoint, kNegCosScale);
+        const double raw_neg_patch = static_cast<double>(neg_patch_score);
+        const double s_neg_patch =
+            std::isfinite(raw_neg_patch) ? std::clamp(raw_neg_patch, 0.0, 1.0) : 0.0;
+        const double s_neg =
+            s_neg_cos * (kNegCosBaseWeight + kNegPatchBoostWeight * s_neg_patch);
+        neg_gate = 1.0 - kNegMaxPenalty * s_neg;
     }
 
     const double final_score = std::clamp(100.0 * clean_gate * rel * neg_gate, 0.0, 100.0);
@@ -314,6 +403,7 @@ struct StrikeMambaEngine::Impl {
     mutable ScopedDeviceBuffer cross_attn;       // [d] fp16
     mutable ScopedDeviceBuffer cross_ctx;        // [d] fp16
     mutable ScopedDeviceBuffer cross_score_f32;  // [1] float32
+    mutable std::vector<float> host_upper_luma;  // [96 * 256] float32 readback scratch
 
     // Temporal Bi-Mamba scratch (dynamically sized to sequence length T).
     mutable ScopedDeviceBuffer mamba_u_f32;      // [T * d] float32 upload stage
@@ -805,6 +895,9 @@ struct StrikeMambaEngine::Impl {
 
         out_tok.timestamp_sec = timestamp_sec;
         out_tok.v_strike.resize(static_cast<std::size_t>(d));
+        if (host_upper_luma.size() != kUpperLumaFloats) {
+            return false;
+        }
         if (!drv->memcpy_dtoh(out_tok.v_strike.data(),
                               strike_tok_f32.get(),
                               static_cast<std::size_t>(d) * sizeof(float),
@@ -813,9 +906,14 @@ struct StrikeMambaEngine::Impl {
                               sem_unit_f32.get(),
                               kStrikeEmbedDim * sizeof(float),
                               stream) ||
+            !drv->memcpy_dtoh(host_upper_luma.data(),
+                              luma_curr,
+                              kUpperLumaFloats * sizeof(float),
+                              stream) ||
             !drv->synchronize_stream(stream)) {
             return false;
         }
+        out_tok.has_upper_zncc = compute_upper_luma_zncc_96(host_upper_luma, out_tok.upper_zncc);
 
         out_tok.pos_patch_score = 0.0f;
         out_tok.neg_patch_score = 0.0f;
@@ -1285,6 +1383,7 @@ std::unique_ptr<StrikeMambaEngine> StrikeMambaEngine::create(
             return nullptr;
         }
 
+        impl->host_upper_luma.assign(kUpperLumaFloats, 0.0f);
         if (!impl->bind_weight_layout() || !impl->allocate_fixed_scratch()) {
             return nullptr;
         }
@@ -1451,9 +1550,12 @@ StrikeFrameOutput StrikeMambaEngine::evaluate_image(const HostImageView& image,
                 return {};
             }
         }
-        return compute_final_score(
+        StrikeFrameOutput res = compute_final_score(
             attrs[0][0], attrs[0][1], attrs[0][2],
             tok.sem_embedding, tok.pos_patch_score, tok.neg_patch_score, query);
+        res.upper_zncc = tok.upper_zncc;
+        res.has_upper_zncc = tok.has_upper_zncc;
+        return res;
     } catch (...) {
         return {};
     }
@@ -1540,7 +1642,8 @@ std::unique_ptr<StrikeMambaEngine::VideoStreamSession> StrikeMambaEngine::create
 
 std::vector<StrikeFrameOutput> StrikeMambaEngine::score_temporal_sequence(
     std::span<const FrameVisualToken> sequence,
-    const PreparedQueryGpu& query) const noexcept {
+    const PreparedQueryGpu& query,
+    double pos_cos_midpoint) const noexcept {
     std::vector<StrikeFrameOutput> out(sequence.size());
     if (!impl_ || sequence.empty()) {
         return out;
@@ -1564,7 +1667,10 @@ std::vector<StrikeFrameOutput> StrikeMambaEngine::score_temporal_sequence(
                 sequence[i].sem_embedding,
                 sequence[i].pos_patch_score,
                 sequence[i].neg_patch_score,
-                query);
+                query,
+                pos_cos_midpoint);
+            out[i].upper_zncc = sequence[i].upper_zncc;
+            out[i].has_upper_zncc = sequence[i].has_upper_zncc;
         }
         return out;
     } catch (...) {
@@ -1631,7 +1737,8 @@ std::unique_ptr<StrikeMambaEngine::VideoStreamSession> StrikeMambaEngine::create
 }
 std::vector<StrikeFrameOutput> StrikeMambaEngine::score_temporal_sequence(
     std::span<const FrameVisualToken> sequence,
-    const PreparedQueryGpu&) const noexcept {
+    const PreparedQueryGpu&,
+    double /*pos_cos_midpoint*/) const noexcept {
     return std::vector<StrikeFrameOutput>(sequence.size());
 }
 

@@ -15,8 +15,9 @@ namespace {
 
 constexpr std::size_t kMaxApexBursts = 24;
 constexpr double kApexSuppressionRadiusSec = 0.45;
-constexpr double kApexFallbackRadiusSec = 2.0;
-constexpr double kApexBurstCosineCeiling = 0.94;
+constexpr double kFallbackMinGapSec = 2.0;
+constexpr double kApexBurstCosineCeiling = 0.91;
+constexpr double kUpperFrameZnccCeiling = 0.94;
 constexpr double kMaxPeakJunkProb = 0.80;
 
 constexpr std::size_t kMaxUnpromptedStrikingFrames = 100;
@@ -24,11 +25,10 @@ constexpr std::size_t kMaxPromptStrikingFrames = 32;
 constexpr std::size_t kMaxDppPoolSize = 600;
 
 constexpr double kUnpromptedHardCosineThreshold = 0.88;
-constexpr double kPromptHardCosineThreshold = 0.94;
-constexpr double kPoolFallbackCosineCeiling = 0.995;
+constexpr double kPromptHardCosineThreshold = 0.91;
 
 constexpr double kUnpromptedDppQualityTemperature = 3.0;
-constexpr double kPromptDppQualityTemperature = 10.0;
+constexpr double kPromptDppQualityTemperature = 8.5;
 constexpr double kDppPsdJitter = 1e-4;
 constexpr double kMinDppResidual = 1e-12;
 constexpr double kDuplicateTimestampEpsSec = 1e-3;
@@ -38,6 +38,7 @@ constexpr double kMaxCandidateScore = 100.0;
 
 constexpr std::size_t kDotUnrollWidth = 4;
 static_assert(kSemanticEmbedDim % kDotUnrollWidth == 0);
+static_assert(kUpperFrameSigDim % kDotUnrollWidth == 0);
 
 struct PoolCandidate {
     ScoredCandidate cand;
@@ -63,44 +64,65 @@ struct DppModeConfig {
     return DppModeConfig{};
 }
 
-[[nodiscard]] std::array<float, kSemanticEmbedDim> normalize_unit_512(
-    const std::array<float, kSemanticEmbedDim>& src) noexcept {
+template <std::size_t N>
+[[nodiscard]] bool try_normalize_unit(const std::array<float, N>& src,
+                                      std::array<float, N>& out) noexcept {
     double sum_sq = 0.0;
-    bool all_finite = true;
     for (const float v : src) {
         if (!std::isfinite(v)) {
-            all_finite = false;
-            break;
+            out.fill(0.0f);
+            return false;
         }
         const double dv = static_cast<double>(v);
         sum_sq += dv * dv;
     }
 
-    const double norm = all_finite ? std::sqrt(sum_sq) : 0.0;
-    std::array<float, kSemanticEmbedDim> out{};
-    if (!all_finite || !std::isfinite(norm) || norm <= kMinUnitNorm) {
-        out[0] = 1.0f;
-        return out;
+    const double norm = std::sqrt(sum_sq);
+    if (!std::isfinite(norm) || norm <= kMinUnitNorm) {
+        out.fill(0.0f);
+        return false;
     }
     if (std::abs(norm - 1.0) <= kUnitNormTol) {
-        return src;
+        out = src;
+        return true;
     }
 
     const double inv_norm = 1.0 / norm;
-    for (std::size_t i = 0; i < kSemanticEmbedDim; ++i) {
+    for (std::size_t i = 0; i < N; ++i) {
         out[i] = static_cast<float>(static_cast<double>(src[i]) * inv_norm);
     }
-    return out;
+    return true;
 }
 
-[[nodiscard]] double dot_512(const std::array<float, kSemanticEmbedDim>& a,
-                             const std::array<float, kSemanticEmbedDim>& b) noexcept {
+[[nodiscard]] bool sanitize_candidate(const ScoredCandidate& cand,
+                                      ScoredCandidate& out) noexcept {
+    if (!cand.valid || !std::isfinite(cand.timestamp) || !std::isfinite(cand.score)) {
+        return false;
+    }
+    out = cand;
+    out.score = std::clamp(cand.score, 0.0, kMaxCandidateScore);
+    if (!try_normalize_unit(cand.embedding, out.embedding)) {
+        out.embedding[0] = 1.0f;
+    }
+    if (cand.has_upper_zncc) {
+        out.has_upper_zncc = try_normalize_unit(cand.upper_zncc, out.upper_zncc);
+    } else {
+        out.upper_zncc.fill(0.0f);
+        out.has_upper_zncc = false;
+    }
+    return true;
+}
+
+template <std::size_t N>
+[[nodiscard]] double dot_unit(const std::array<float, N>& a,
+                              const std::array<float, N>& b) noexcept {
+    static_assert(N > 0 && (N % kDotUnrollWidth) == 0);
     double acc0 = 0.0;
     double acc1 = 0.0;
     double acc2 = 0.0;
     double acc3 = 0.0;
 
-    for (std::size_t i = 0; i < kSemanticEmbedDim; i += kDotUnrollWidth) {
+    for (std::size_t i = 0; i < N; i += kDotUnrollWidth) {
         acc0 += static_cast<double>(a[i]) * static_cast<double>(b[i]);
         acc1 += static_cast<double>(a[i + 1]) * static_cast<double>(b[i + 1]);
         acc2 += static_cast<double>(a[i + 2]) * static_cast<double>(b[i + 2]);
@@ -117,13 +139,19 @@ struct DppModeConfig {
     return a.timestamp < b.timestamp;
 }
 
-[[nodiscard]] bool exceeds_cosine_against_pool(
-    const std::array<float, kSemanticEmbedDim>& embedding,
-    std::span<const ScoredCandidate> pool,
-    double cosine_ceiling) noexcept {
-    return std::ranges::any_of(pool, [&embedding, cosine_ceiling](const ScoredCandidate& existing) noexcept {
-        return dot_512(embedding, existing.embedding) >= cosine_ceiling;
-    });
+[[nodiscard]] bool is_pass1_scene_duplicate(const ScoredCandidate& a,
+                                            const ScoredCandidate& b,
+                                            double cosine_ceiling) noexcept {
+    if (dot_unit(a.embedding, b.embedding) >= cosine_ceiling) {
+        return true;
+    }
+    return a.has_upper_zncc && b.has_upper_zncc &&
+           dot_unit(a.upper_zncc, b.upper_zncc) >= kUpperFrameZnccCeiling;
+}
+
+[[nodiscard]] bool is_pass2_temporal_duplicate(const ScoredCandidate& a,
+                                               const ScoredCandidate& b) noexcept {
+    return std::abs(a.timestamp - b.timestamp) < kFallbackMinGapSec;
 }
 
 }  // namespace
@@ -132,14 +160,13 @@ std::vector<double> select_apex_burst_centers(std::span<const ScoredCandidate> c
     std::vector<ScoredCandidate> valid_peaks;
     valid_peaks.reserve(coarse.size());
     for (const auto& cand : coarse) {
-        if (!cand.valid || !std::isfinite(cand.timestamp) || !std::isfinite(cand.score) ||
-            !std::isfinite(cand.junk_prob) || cand.junk_prob >= kMaxPeakJunkProb) {
+        if (!std::isfinite(cand.junk_prob) || cand.junk_prob >= kMaxPeakJunkProb) {
             continue;
         }
-        ScoredCandidate norm_cand = cand;
-        norm_cand.score = std::clamp(cand.score, 0.0, kMaxCandidateScore);
-        norm_cand.embedding = normalize_unit_512(cand.embedding);
-        valid_peaks.push_back(norm_cand);
+        ScoredCandidate norm_cand;
+        if (sanitize_candidate(cand, norm_cand)) {
+            valid_peaks.push_back(norm_cand);
+        }
     }
     if (valid_peaks.empty()) {
         return {};
@@ -151,7 +178,7 @@ std::vector<double> select_apex_burst_centers(std::span<const ScoredCandidate> c
     selected_indices.reserve(std::min(valid_peaks.size(), kMaxApexBursts));
     std::vector<std::uint8_t> chosen(valid_peaks.size(), 0U);
 
-    // Pass 1: distinct visual scenes (|dt| >= 0.45s and cosine < 0.94).
+    // Pass 1: distinct visual scenes (|dt| >= 0.45s, semantic cosine < 0.91, upper-2/3 ZNCC < 0.94).
     for (std::size_t i = 0; i < valid_peaks.size(); ++i) {
         if (selected_indices.size() >= kMaxApexBursts) {
             break;
@@ -161,7 +188,7 @@ std::vector<double> select_apex_burst_centers(std::span<const ScoredCandidate> c
             selected_indices, [&valid_peaks, &cand](std::size_t sel_idx) noexcept {
                 const auto& existing = valid_peaks[sel_idx];
                 return std::abs(existing.timestamp - cand.timestamp) < kApexSuppressionRadiusSec ||
-                       dot_512(cand.embedding, existing.embedding) >= kApexBurstCosineCeiling;
+                       is_pass1_scene_duplicate(cand, existing, kApexBurstCosineCeiling);
             });
         if (!suppressed) {
             selected_indices.push_back(i);
@@ -178,10 +205,10 @@ std::vector<double> select_apex_burst_centers(std::span<const ScoredCandidate> c
             if (chosen[i] != 0U) {
                 continue;
             }
-            const double ts = valid_peaks[i].timestamp;
+            const auto& cand = valid_peaks[i];
             const bool too_close = std::ranges::any_of(
-                selected_indices, [&valid_peaks, ts](std::size_t sel_idx) noexcept {
-                    return std::abs(valid_peaks[sel_idx].timestamp - ts) < kApexFallbackRadiusSec;
+                selected_indices, [&valid_peaks, &cand](std::size_t sel_idx) noexcept {
+                    return is_pass2_temporal_duplicate(cand, valid_peaks[sel_idx]);
                 });
             if (!too_close) {
                 selected_indices.push_back(i);
@@ -213,13 +240,10 @@ std::vector<double> select_striking_frames(std::span<const ScoredCandidate> cand
     std::vector<ScoredCandidate> sanitized;
     sanitized.reserve(candidates.size());
     for (const auto& cand : candidates) {
-        if (!cand.valid || !std::isfinite(cand.timestamp) || !std::isfinite(cand.score)) {
-            continue;
+        ScoredCandidate norm_cand;
+        if (sanitize_candidate(cand, norm_cand)) {
+            sanitized.push_back(norm_cand);
         }
-        ScoredCandidate norm_cand = cand;
-        norm_cand.score = std::clamp(cand.score, 0.0, kMaxCandidateScore);
-        norm_cand.embedding = normalize_unit_512(cand.embedding);
-        sanitized.push_back(norm_cand);
     }
     if (sanitized.empty()) {
         return {};
@@ -250,11 +274,11 @@ std::vector<double> select_striking_frames(std::span<const ScoredCandidate> cand
     std::ranges::sort(dedup_ts, score_desc_timestamp_asc);
 
     // Two-pass pre-deduplicated DPP pool construction (<= 600):
-    // Pass 1 admits distinct scene peaks (< hard_cosine_ceiling) so static CG holds
-    // cannot starve lower-ranked scenes out of the 600-slot DPP pool.
-    // Pass 2 backfills remaining slots (< 0.995) as fallback candidates only after
-    // eligible Pass-1 peaks are exhausted, preventing noisy static holds from
-    // preempting their higher-scoring Pass-1 apex via orthogonal jitter.
+    // Pass 1 admits distinct visual scenes (semantic cosine < hard_cosine_ceiling and
+    // upper-2/3 luma ZNCC < 0.94) so static CG / dialogue-box holds cannot starve
+    // lower-ranked scenes out of the 600-slot DPP pool.
+    // Pass 2 backfills remaining slots with temporally spaced fallback candidates
+    // (|dt| >= 2.0s) that can be selected only after all Pass-1 peaks are exhausted.
     std::vector<ScoredCandidate> pass1_accepted;
     pass1_accepted.reserve(std::min(dedup_ts.size(), kMaxDppPoolSize));
     std::vector<PoolCandidate> dpp_pool;
@@ -265,10 +289,14 @@ std::vector<double> select_striking_frames(std::span<const ScoredCandidate> cand
         if (dpp_pool.size() >= kMaxDppPoolSize) {
             break;
         }
-        if (!exceeds_cosine_against_pool(
-                dedup_ts[i].embedding, pass1_accepted, cfg.hard_cosine_ceiling)) {
-            pass1_accepted.push_back(dedup_ts[i]);
-            dpp_pool.push_back(PoolCandidate{dedup_ts[i], true});
+        const auto& cand = dedup_ts[i];
+        const bool dup_in_pass1 = std::ranges::any_of(
+            pass1_accepted, [&cand, &cfg](const ScoredCandidate& existing) noexcept {
+                return is_pass1_scene_duplicate(cand, existing, cfg.hard_cosine_ceiling);
+            });
+        if (!dup_in_pass1) {
+            pass1_accepted.push_back(cand);
+            dpp_pool.push_back(PoolCandidate{cand, true});
             in_pool[i] = 1U;
         }
     }
@@ -283,10 +311,14 @@ std::vector<double> select_striking_frames(std::span<const ScoredCandidate> cand
             if (in_pool[i] != 0U) {
                 continue;
             }
-            if (!exceeds_cosine_against_pool(
-                    dedup_ts[i].embedding, all_accepted, kPoolFallbackCosineCeiling)) {
-                all_accepted.push_back(dedup_ts[i]);
-                dpp_pool.push_back(PoolCandidate{dedup_ts[i], false});
+            const auto& cand = dedup_ts[i];
+            const bool dup_in_pass2 = std::ranges::any_of(
+                all_accepted, [&cand](const ScoredCandidate& existing) noexcept {
+                    return is_pass2_temporal_duplicate(cand, existing);
+                });
+            if (!dup_in_pass2) {
+                all_accepted.push_back(cand);
+                dpp_pool.push_back(PoolCandidate{cand, false});
                 in_pool[i] = 1U;
             }
         }
@@ -315,7 +347,7 @@ std::vector<double> select_striking_frames(std::span<const ScoredCandidate> cand
     std::vector<std::uint8_t> eliminated(m, 0U);
     std::vector<double> sim_chol(m * k_cap, 0.0);
 
-    std::vector<ScoredCandidate> selected;
+    std::vector<PoolCandidate> selected;
     selected.reserve(k_cap);
     std::size_t rank = 0;
 
@@ -345,13 +377,19 @@ std::vector<double> select_striking_frames(std::span<const ScoredCandidate> cand
         }
 
         eliminated[best_idx] = 1U;
-        if (exceeds_cosine_against_pool(
-                dpp_pool[best_idx].cand.embedding, selected, cfg.hard_cosine_ceiling)) {
+        const PoolCandidate& picked = dpp_pool[best_idx];
+        const bool conflicts_with_selected = std::ranges::any_of(
+            selected, [&picked, &cfg](const PoolCandidate& sel) noexcept {
+                return picked.from_pass1
+                           ? is_pass1_scene_duplicate(picked.cand, sel.cand, cfg.hard_cosine_ceiling)
+                           : is_pass2_temporal_duplicate(picked.cand, sel.cand);
+            });
+        if (conflicts_with_selected) {
             sim_diag_sq[best_idx] = 0.0;
             continue;
         }
 
-        selected.push_back(dpp_pool[best_idx].cand);
+        selected.push_back(picked);
         if (selected.size() >= k_cap) {
             break;
         }
@@ -364,14 +402,18 @@ std::vector<double> select_striking_frames(std::span<const ScoredCandidate> cand
                 continue;
             }
 
-            const double cos_sim =
-                dot_512(dpp_pool[i].cand.embedding, dpp_pool[best_idx].cand.embedding);
-            if (cos_sim >= cfg.hard_cosine_ceiling) {
+            const bool reject_i =
+                dpp_pool[i].from_pass1
+                    ? is_pass1_scene_duplicate(
+                          dpp_pool[i].cand, picked.cand, cfg.hard_cosine_ceiling)
+                    : is_pass2_temporal_duplicate(dpp_pool[i].cand, picked.cand);
+            if (reject_i) {
                 eliminated[i] = 1U;
                 sim_diag_sq[i] = 0.0;
                 continue;
             }
 
+            const double cos_sim = dot_unit(dpp_pool[i].cand.embedding, picked.cand.embedding);
             const double psd_sim = (1.0 - kDppPsdJitter) * (0.5 * (1.0 + cos_sim));
             double proj = 0.0;
             const double* row_i = &sim_chol[i * k_cap];
@@ -387,17 +429,22 @@ std::vector<double> select_striking_frames(std::span<const ScoredCandidate> cand
     }
 
     if (cfg.order_by_score_desc) {
-        std::ranges::sort(selected, score_desc_timestamp_asc);
+        std::ranges::sort(selected, [](const PoolCandidate& a, const PoolCandidate& b) noexcept {
+            if (a.from_pass1 != b.from_pass1) {
+                return a.from_pass1 > b.from_pass1;
+            }
+            return score_desc_timestamp_asc(a.cand, b.cand);
+        });
     } else {
-        std::ranges::sort(selected, [](const ScoredCandidate& a, const ScoredCandidate& b) noexcept {
-            return a.timestamp < b.timestamp;
+        std::ranges::sort(selected, [](const PoolCandidate& a, const PoolCandidate& b) noexcept {
+            return a.cand.timestamp < b.cand.timestamp;
         });
     }
 
     std::vector<double> out_timestamps;
     out_timestamps.reserve(selected.size());
-    for (const auto& cand : selected) {
-        out_timestamps.push_back(cand.timestamp);
+    for (const auto& item : selected) {
+        out_timestamps.push_back(item.cand.timestamp);
     }
     return out_timestamps;
 }

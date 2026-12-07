@@ -588,23 +588,27 @@ def compute_final_strike_score(
     pos_patch_score: torch.Tensor | None = None,
     t_neg: torch.Tensor | None = None,
     neg_patch_score: torch.Tensor | None = None,
+    pos_cos_midpoint: float = 0.14,
 ) -> torch.Tensor:
     """Exact [0, 100] StrikeMamba-XL composite scoring formula shared with C++ FrameScorer."""
-    clean_gate = 1.0 - 0.90 * junk_prob
-    visual_appeal = 0.65 * aesthetic + 0.35 * climax
+    clean_gate = 1.0 - 0.90 * junk_prob.clamp(0.0, 1.0)
+    visual_appeal = 0.65 * aesthetic.clamp(0.0, 1.0) + 0.35 * climax.clamp(0.0, 1.0)
     if v_sem is not None and t_pos is not None and pos_patch_score is not None:
-        s_cos = ((v_sem * t_pos).sum(dim=-1) + 1.0).mul(0.5).clamp(0.0, 1.0)
-        pos_match = 0.55 * s_cos + 0.45 * pos_patch_score
-        rel = 0.78 * pos_match + 0.22 * visual_appeal
+        dot_pos = (v_sem * t_pos).sum(dim=-1)
+        s_cos = torch.sigmoid(((dot_pos - pos_cos_midpoint) * 18.0).clamp(-60.0, 60.0))
+        s_patch = pos_patch_score.clamp(0.0, 1.0)
+        pos_match = 0.75 * s_cos + 0.25 * s_patch
+        rel = pos_match * (0.82 + 0.18 * visual_appeal)
     else:
         rel = visual_appeal
 
     if v_sem is not None and t_neg is not None and neg_patch_score is not None:
-        s_neg = (
-            0.60 * (v_sem * t_neg).sum(dim=-1) + 0.40 * (2.0 * neg_patch_score - 1.0)
-        ).clamp(0.0, 1.0)
+        dot_neg = (v_sem * t_neg).sum(dim=-1)
+        s_neg_cos = torch.sigmoid(((dot_neg - 0.16) * 18.0).clamp(-60.0, 60.0))
+        s_neg_patch = neg_patch_score.clamp(0.0, 1.0)
+        s_neg = s_neg_cos * (0.75 + 0.25 * s_neg_patch)
         neg_gate = 1.0 - 0.85 * s_neg
     else:
         neg_gate = torch.ones_like(clean_gate)
 
-    return 100.0 * clean_gate * rel * neg_gate
+    return (100.0 * clean_gate * rel * neg_gate).clamp(0.0, 100.0)

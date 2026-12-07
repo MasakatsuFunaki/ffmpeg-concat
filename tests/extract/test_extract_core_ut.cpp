@@ -1571,13 +1571,19 @@ TEST(FrameScorerTest, WordPieceMaxSeq64AndHandCalculatedStrikeMambaScoringSeams)
     // Pinned hand-calculated StrikeMamba-XL vectors on 16:9 pure Red BGR (0, 0, 255):
     //   aesthetic = 0.50, climax = 0.50, junk_prob = 0.50, patch_score = 0.50, v_sem = +e_0
     //   encode_text("boss") = +e_0, encode_text("menu") = -e_0
-    //   clean_gate = 1 - 0.90*0.50 = 0.55; visual_appeal = 0.65*0.50 + 0.35*0.50 = 0.50
-    //   1) default {}      -> 100 * 0.55 * 0.50 = 27.5
-    //   2) prompt="boss"   -> pos_match = 0.55*1.0 + 0.45*0.50 = 0.775;
-    //                         rel = 0.78*0.775 + 0.22*0.50 = 0.7145; score = 55 * 0.7145 = 39.2975
-    //   3) neg="boss"      -> s_neg = clamp(0.60*1.0 + 0.0, 0, 1) = 0.60;
-    //                         neg_gate = 1 - 0.85*0.60 = 0.49; score = 27.5 * 0.49 = 13.475
-    //   4) neg="menu"      -> s_neg = clamp(-0.60 + 0.0, 0, 1) = 0.0; score = 27.5
+    //   clean_gate = 1 - 0.90*0.50 = 0.55; visual_appeal = 0.65*0.50 + 0.35*0.50 = 0.50;
+    //   appeal_mult = 0.82 + 0.18*0.50 = 0.91
+    //   1) default {}           -> 100 * 0.55 * 0.50 = 27.5
+    //   2) prompt="boss"        -> dot_pos = +1.0, s_cos = 1/(1+exp(-18*(1.0-0.14))) ~= 1.0;
+    //                              pos_match = 0.75*1.0 + 0.25*0.50 = 0.875;
+    //                              rel = 0.875 * 0.91 = 0.79625; score = 55.0 * 0.79625 = 43.79375
+    //   3) neg="boss"           -> dot_neg = +1.0, s_neg_cos = 1/(1+exp(-18*(1.0-0.16))) ~= 1.0;
+    //                              s_neg = 1.0 * (0.75 + 0.25*0.50) = 0.875;
+    //                              neg_gate = 1 - 0.85*0.875 = 0.25625; score = 27.5 * 0.25625 = 7.046875
+    //   4) neg="menu"           -> dot_neg = -1.0, s_neg_cos = 1/(1+exp(-18*(-1.0-0.16))) ~= 0.0;
+    //                              s_neg ~= 0.0, neg_gate ~= 1.0; score = 27.5
+    //   5) prompt="boss" + neg  -> neg="boss": 43.79375 * 0.25625 = 11.2221484375;
+    //                              neg="menu": 43.79375 * 1.0 = 43.79375
     std::array<float, kSemanticEmbedDim> emb_boss{};
     std::array<float, kSemanticEmbedDim> emb_menu{};
     ASSERT_TRUE(scorer->encode_text("boss", emb_boss));
@@ -1603,20 +1609,31 @@ TEST(FrameScorerTest, WordPieceMaxSeq64AndHandCalculatedStrikeMambaScoringSeams)
     const ScoredFrame res_pos =
         scorer->evaluate(red_bgr, ScoringQuery{.prompt = "boss", .negative_prompt = {}});
     ASSERT_TRUE(res_pos.valid);
-    EXPECT_NEAR(res_pos.score, 39.2975, kPinnedScoreTol);
+    EXPECT_NEAR(res_pos.score, 43.79375, kPinnedScoreTol);
 
     const ScoredFrame res_neg_hit =
         scorer->evaluate(red_bgr, ScoringQuery{.prompt = {}, .negative_prompt = "boss"});
     ASSERT_TRUE(res_neg_hit.valid);
-    EXPECT_NEAR(res_neg_hit.score, 13.475, kPinnedScoreTol);
+    EXPECT_NEAR(res_neg_hit.score, 7.046875, kPinnedScoreTol);
 
     const ScoredFrame res_neg_clamped =
         scorer->evaluate(red_bgr, ScoringQuery{.prompt = {}, .negative_prompt = "menu"});
     ASSERT_TRUE(res_neg_clamped.valid);
     EXPECT_NEAR(res_neg_clamped.score, 27.5, kPinnedScoreTol);
 
+    const ScoredFrame res_pos_neg_hit =
+        scorer->evaluate(red_bgr, ScoringQuery{.prompt = "boss", .negative_prompt = "boss"});
+    ASSERT_TRUE(res_pos_neg_hit.valid);
+    EXPECT_NEAR(res_pos_neg_hit.score, 11.2221484375, kPinnedScoreTol);
+
+    const ScoredFrame res_pos_neg_clear =
+        scorer->evaluate(red_bgr, ScoringQuery{.prompt = "boss", .negative_prompt = "menu"});
+    ASSERT_TRUE(res_pos_neg_clear.valid);
+    EXPECT_NEAR(res_pos_neg_clear.score, 43.79375, kPinnedScoreTol);
+
     // Pinned evaluate_batch on [red (+e_0), empty, cyan (-e_0: R-B=-2, G-B=0, R+B=0)] with prompt="boss":
-    //   red -> 39.2975; empty -> invalid (0.0); cyan (dot=-1 -> s_cos=0) -> 55 * (0.78*0.225 + 0.11) = 15.7025.
+    //   red -> 43.79375; empty -> invalid (0.0);
+    //   cyan (dot=-1 -> s_cos~=0, pos_match=0.125, rel=0.125*0.91=0.11375) -> 55.0 * 0.11375 = 6.25625.
     const cv::Mat cyan_bgr(180, 320, CV_8UC3, cv::Scalar(255, 255, 0));
     const std::array<cv::Mat, 3> pinned_batch{{red_bgr, cv::Mat{}, cyan_bgr}};
     const auto pinned_batch_out = scorer->evaluate_batch(
@@ -1625,9 +1642,9 @@ TEST(FrameScorerTest, WordPieceMaxSeq64AndHandCalculatedStrikeMambaScoringSeams)
     EXPECT_TRUE(pinned_batch_out[0].valid);
     EXPECT_FALSE(pinned_batch_out[1].valid);
     EXPECT_TRUE(pinned_batch_out[2].valid);
-    EXPECT_NEAR(pinned_batch_out[0].score, 39.2975, kPinnedScoreTol);
+    EXPECT_NEAR(pinned_batch_out[0].score, 43.79375, kPinnedScoreTol);
     EXPECT_DOUBLE_EQ(pinned_batch_out[1].score, 0.0);
-    EXPECT_NEAR(pinned_batch_out[2].score, 15.7025, kPinnedScoreTol);
+    EXPECT_NEAR(pinned_batch_out[2].score, 6.25625, kPinnedScoreTol);
     EXPECT_NEAR(pinned_batch_out[0].embedding[0], 1.0f, kFp16EmbedTol);
     EXPECT_NEAR(pinned_batch_out[2].embedding[0], -1.0f, kFp16EmbedTol);
 
@@ -1648,7 +1665,7 @@ TEST(FrameScorerTest, WordPieceMaxSeq64AndHandCalculatedStrikeMambaScoringSeams)
     EXPECT_EQ(moved_ctor.model_id(), sha256_hex_bytes(bundle));
     EXPECT_NEAR(
         moved_ctor.evaluate(red_bgr, ScoringQuery{.prompt = "boss", .negative_prompt = {}}).score,
-        39.2975,
+        43.79375,
         kPinnedScoreTol);
 
     FrameScorer moved_assign;
@@ -2182,7 +2199,7 @@ TEST(StrikingSelectionTest, TwoPassDppPoolDefeatsStaticCgStarvationAndHonorsProm
     using extract_detail::select_striking_frames;
 
     // Construct 24 distinct moon scenes sharing prompt direction e_0 with exact pairwise
-    // cosine = 0.90 (0.88 < 0.90 < 0.94):
+    // cosine = 0.90 (0.88 < 0.90 < 0.91):
     //   v_m = sqrt(0.90) * e_0 + sqrt(0.10) * e_{1 + m}.
     const float shared_w = static_cast<float>(std::sqrt(0.90));
     const float unique_w = static_cast<float>(std::sqrt(0.10));
@@ -2231,8 +2248,9 @@ TEST(StrikingSelectionTest, TwoPassDppPoolDefeatsStaticCgStarvationAndHonorsProm
 
     // Add 2,164 off-prompt orthogonal indoor scenes (cos = 0.0 vs moon cone, score <= 48.0).
     // By Sherman-Morrison, after 23 moon picks (rho ~= 0.95), the 24th moon residual is 0.05225
-    // vs 0.7374 for orthogonal indoor (14.11x diversity penalty); T = 10.0 gives exp(3.4) = 29.96x
-    // quality advantage so all 24 moon scenes still beat every indoor distractor.
+    // vs 0.7374 for orthogonal indoor (14.11x diversity penalty); T = 8.5 gives exp(2.89) = 17.99x
+    // quality advantage (17.993 * 0.05225 = 0.9401 > 0.7374) so all 24 moon scenes still beat
+    // every indoor distractor.
     for (std::size_t j = 0; j < 2164; ++j) {
         std::array<float, kSemanticEmbedDim> indoor_emb{};
         indoor_emb[100u + (j % 400u)] = 1.0f;
@@ -2287,6 +2305,211 @@ TEST(StrikingSelectionTest, TwoPassDppPoolDefeatsStaticCgStarvationAndHonorsProm
     const std::vector<double> merged_prompted = select_striking_frames(ts_seam, true);
     const std::vector<double> expected_merged{5.0005, 5.0020};
     EXPECT_EQ(merged_prompted, expected_merged);
+}
+
+TEST(StrikingSelectionTest, StaticDialogueDuplicateSeamAt091SuppressesHoldFloodInPromptedAndBurstModes) {
+    using extract_detail::ScoredCandidate;
+    using extract_detail::select_apex_burst_centers;
+    using extract_detail::select_striking_frames;
+
+    // 1. Visual-novel / talking-head static dialogue cluster:
+    //    6 dialogue-box variations on the same static background (t = 10..30s, scores 92.0..89.5)
+    //    with pairwise cosine = 0.92 (>= 0.91):
+    //      d_k = sqrt(0.92) * e_0 + sqrt(0.08) * e_{1 + k}
+    //    ahead of a distinct target scene at score = 74.0 (orthogonal e_20, t = 130s) and 22
+    //    additional distinct scenes (scores 73.0..52.0, orthogonal e_{21..42}, t = 160..790s).
+    const float dlg_shared = static_cast<float>(std::sqrt(0.92));
+    const float dlg_unique = static_cast<float>(std::sqrt(0.08));
+    std::vector<ScoredCandidate> scene_stream;
+    scene_stream.reserve(29);
+
+    for (std::size_t k = 0; k < 6; ++k) {
+        std::array<float, kSemanticEmbedDim> emb{};
+        emb[0] = dlg_shared;
+        emb[1u + k] = dlg_unique;
+        scene_stream.push_back(ScoredCandidate{
+            10.0 + static_cast<double>(k) * 4.0,
+            92.0 - 0.5 * static_cast<double>(k),
+            0.03,
+            emb,
+            true,
+        });
+    }
+    for (std::size_t s = 0; s < 23; ++s) {
+        std::array<float, kSemanticEmbedDim> emb{};
+        emb[20u + s] = 1.0f;
+        scene_stream.push_back(ScoredCandidate{
+            130.0 + static_cast<double>(s) * 30.0,
+            74.0 - static_cast<double>(s),
+            0.04,
+            emb,
+            true,
+        });
+    }
+
+    // Prompted MAP-DPP (prompt_active = true) must keep all 24 distinct Pass-1 visual scenes
+    // ahead of any Pass-2 temporal backfill: rank #1 = 10.0s @ 92.0 (apex of the 0.92 dialogue
+    // cluster), ranks #2..#24 = all 23 distinct scenes (130.0s..790.0s), followed by the 5
+    // reachable Pass-2 backfill holds (14.0s..30.0s, |dt| = 4.0s >= 2.0s) in slots 24..28.
+    const std::vector<double> prompted =
+        select_striking_frames(scene_stream, /*prompt_active=*/true);
+    ASSERT_EQ(prompted.size(), 29u);
+    EXPECT_DOUBLE_EQ(prompted[0], 10.0);
+    EXPECT_DOUBLE_EQ(prompted[1], 130.0);
+    for (std::size_t s = 0; s < 23; ++s) {
+        SCOPED_TRACE(s);
+        EXPECT_DOUBLE_EQ(prompted[1u + s], 130.0 + static_cast<double>(s) * 30.0);
+    }
+    for (std::size_t k = 1; k < 6; ++k) {
+        SCOPED_TRACE(k);
+        EXPECT_DOUBLE_EQ(prompted[23u + k], 10.0 + static_cast<double>(k) * 4.0);
+    }
+
+    // Stage 2 select_apex_burst_centers must likewise admit only 1 burst center (10.0s) from
+    // the 0.92 dialogue cluster so all 23 distinct scenes receive micro-burst windows.
+    const std::vector<double> burst_centers = select_apex_burst_centers(scene_stream);
+    ASSERT_EQ(burst_centers.size(), 24u);
+    EXPECT_DOUBLE_EQ(burst_centers[0], 10.0);
+    for (std::size_t s = 0; s < 23; ++s) {
+        SCOPED_TRACE(s);
+        EXPECT_DOUBLE_EQ(burst_centers[1u + s], 130.0 + static_cast<double>(s) * 30.0);
+    }
+
+    // 2. Exact 0.91 cosine ceiling boundary seam (< 0.91 accepted vs >= 0.91 rejected):
+    //    Spaced by 0.60s (>= 0.45s Pass-1 gap, < 2.0s Pass-2 backfill gap) against e_0 at t = 1.0s.
+    std::array<float, kSemanticEmbedDim> anchor_e0{};
+    anchor_e0[0] = 1.0f;
+
+    std::array<float, kSemanticEmbedDim> at_ceiling{};
+    at_ceiling[0] = 0.91f;  // IEEE-754 binary32 = 0.9100000262 >= 0.91 -> rejected
+    at_ceiling[1] = std::sqrt(std::max(0.0f, 1.0f - (0.91f * 0.91f)));
+
+    std::array<float, kSemanticEmbedDim> below_ceiling{};
+    below_ceiling[0] = 0.9095f;  // 0.9095000029 < 0.91 -> accepted
+    below_ceiling[2] = std::sqrt(std::max(0.0f, 1.0f - (0.9095f * 0.9095f)));
+
+    const std::array<ScoredCandidate, 3> seam_cases{{
+        ScoredCandidate{1.0, 95.0, 0.02, anchor_e0, true},
+        ScoredCandidate{1.6, 90.0, 0.02, at_ceiling, true},
+        ScoredCandidate{2.2, 85.0, 0.02, below_ceiling, true},
+    }};
+    const std::vector<double> expected_seam{1.0, 2.2};
+    EXPECT_EQ(select_striking_frames(seam_cases, /*prompt_active=*/true), expected_seam);
+    EXPECT_EQ(select_apex_burst_centers(seam_cases), expected_seam);
+}
+
+TEST(StrikingSelectionTest, UpperFrameZnccDialogueToggleAndStationaryClipPass2BackfillSeams) {
+    using extract_detail::kUpperFrameSigDim;
+    using extract_detail::ScoredCandidate;
+    using extract_detail::select_apex_burst_centers;
+    using extract_detail::select_striking_frames;
+
+    const auto make_sem_basis = [](std::size_t axis) noexcept {
+        std::array<float, kSemanticEmbedDim> v{};
+        v[axis % kSemanticEmbedDim] = 1.0f;
+        return v;
+    };
+    const auto make_upper_basis = [](std::size_t axis) noexcept {
+        std::array<float, kUpperFrameSigDim> u{};
+        u[axis % kUpperFrameSigDim] = 1.0f;
+        return u;
+    };
+
+    // 1. Upper-2/3 luma ZNCC 0.94 boundary seam when semantic cosine is 0.84 (< 0.91)
+    //    due to a toggled bottom dialogue box, with 31 additional distinct Pass-1 scenes
+    //    (|P_1| = 33 >= 32 so Pass 2 is not needed):
+    //      - Anchor A (t=5.0s, score=95.0): sem = e_0, upper = u_0
+    //      - Dialogue-toggle duplicate B1 (t=9.0s, score=93.0): sem cos = 0.84 < 0.91,
+    //        upper ZNCC = 0.94f (IEEE-754 binary32 >= 0.94 exact ceiling) -> suppressed in Pass 1!
+    //      - Distinct upper-layout scene B2 (t=13.0s, score=91.0): sem cos = 0.84 < 0.91,
+    //        upper ZNCC = 0.939f (< 0.94) -> kept in Pass 1!
+    //      - Degenerate NaN upper_zncc candidate B3 (t=17.0s, score=89.0): has_upper_zncc = true
+    //        with NaN entry -> canonicalized to has_upper_zncc = false at ingress and kept via sem!
+    std::array<float, kSemanticEmbedDim> sem_anchor = make_sem_basis(0);
+    std::array<float, kSemanticEmbedDim> sem_b1{};
+    sem_b1[0] = 0.84f;
+    sem_b1[1] = std::sqrt(std::max(0.0f, 1.0f - (0.84f * 0.84f)));
+
+    std::array<float, kSemanticEmbedDim> sem_b2{};
+    sem_b2[0] = 0.84f;
+    sem_b2[2] = std::sqrt(std::max(0.0f, 1.0f - (0.84f * 0.84f)));
+
+    std::array<float, kUpperFrameSigDim> upper_anchor = make_upper_basis(0);
+    std::array<float, kUpperFrameSigDim> upper_at_094{};
+    upper_at_094[0] = std::nextafter(0.94f, 1.0f);  // strictly >= 0.94 in double
+    upper_at_094[1] = std::sqrt(std::max(0.0f, 1.0f - (upper_at_094[0] * upper_at_094[0])));
+
+    std::array<float, kUpperFrameSigDim> upper_below_094{};
+    upper_below_094[0] = 0.939f;  // < 0.94 in double
+    upper_below_094[2] = std::sqrt(std::max(0.0f, 1.0f - (0.939f * 0.939f)));
+
+    std::array<float, kUpperFrameSigDim> upper_nan = upper_anchor;
+    upper_nan[5] = std::numeric_limits<float>::quiet_NaN();
+
+    std::vector<ScoredCandidate> zncc_stream;
+    zncc_stream.reserve(35);
+    zncc_stream.push_back(ScoredCandidate{5.0, 95.0, 0.02, sem_anchor, true, upper_anchor, true});
+    zncc_stream.push_back(ScoredCandidate{9.0, 93.0, 0.02, sem_b1, true, upper_at_094, true});
+    zncc_stream.push_back(ScoredCandidate{13.0, 91.0, 0.02, sem_b2, true, upper_below_094, true});
+    zncc_stream.push_back(
+        ScoredCandidate{17.0, 89.0, 0.02, make_sem_basis(3), true, upper_nan, true});
+
+    for (std::size_t s = 0; s < 30; ++s) {
+        zncc_stream.push_back(ScoredCandidate{
+            30.0 + static_cast<double>(s) * 5.0,
+            85.0 - static_cast<double>(s),
+            0.03,
+            make_sem_basis(10u + s),
+            true,
+            make_upper_basis(4u + s),
+            true,
+        });
+    }
+
+    const std::vector<double> zncc_prompted =
+        select_striking_frames(zncc_stream, /*prompt_active=*/true);
+    ASSERT_EQ(zncc_prompted.size(), 32u);
+    EXPECT_DOUBLE_EQ(zncc_prompted[0], 5.0);
+    EXPECT_DOUBLE_EQ(zncc_prompted[1], 13.0);
+    EXPECT_DOUBLE_EQ(zncc_prompted[2], 17.0);
+    EXPECT_EQ(std::ranges::find(zncc_prompted, 9.0), zncc_prompted.end())
+        << "Dialogue-box duplicate at t=9.0s (upper_zncc >= 0.94) must be suppressed in Pass 1";
+
+    const std::vector<double> zncc_bursts = select_apex_burst_centers(zncc_stream);
+    ASSERT_EQ(zncc_bursts.size(), 24u);
+    EXPECT_DOUBLE_EQ(zncc_bursts[0], 5.0);
+    EXPECT_DOUBLE_EQ(zncc_bursts[1], 13.0);
+    EXPECT_DOUBLE_EQ(zncc_bursts[2], 17.0);
+    EXPECT_EQ(std::ranges::find(zncc_bursts, 9.0), zncc_bursts.end());
+
+    // 2. Stationary-tripod clip Pass-2 temporal backfill seam (|dt| >= 2.0s):
+    //    Only 2 distinct Pass-1 shots exist (t=10.0s @ 95.0 on e_0, t=30.0s @ 68.0 on e_1),
+    //    while secondary static-camera traffic frames on e_0/u_0 sit at:
+    //      - t=11.99s @ 91.0 (|dt| = 1.99s < 2.0s -> rejected!)
+    //      - t=12.00s @ 90.0 (|dt| = 2.00s >= 2.0s -> accepted in Pass 2!)
+    //      - t=13.50s @ 89.5 (|13.50 - 12.00| = 1.50s < 2.0s -> rejected!)
+    //      - t=14.50s @ 88.0 (|14.50 - 12.00| = 2.50s >= 2.0s -> accepted in Pass 2!)
+    //      - t=17.00s @ 86.0 (|17.00 - 14.50| = 2.50s >= 2.0s -> accepted in Pass 2!)
+    const std::array<ScoredCandidate, 7> tripod_clip{{
+        ScoredCandidate{10.00, 95.0, 0.02, sem_anchor, true, upper_anchor, true},
+        ScoredCandidate{30.00, 68.0, 0.02, make_sem_basis(1), true, make_upper_basis(1), true},
+        ScoredCandidate{11.99, 91.0, 0.02, sem_anchor, true, upper_anchor, true},
+        ScoredCandidate{12.00, 90.0, 0.02, sem_anchor, true, upper_anchor, true},
+        ScoredCandidate{13.50, 89.5, 0.02, sem_anchor, true, upper_anchor, true},
+        ScoredCandidate{14.50, 88.0, 0.02, sem_anchor, true, upper_anchor, true},
+        ScoredCandidate{17.00, 86.0, 0.02, sem_anchor, true, upper_anchor, true},
+    }};
+
+    // Prompted mode ranks both distinct Pass-1 shots (#1=10.0, #2=30.0) ahead of Pass-2 backfill
+    // (#3=12.0, #4=14.5, #5=17.0) even though Pass-2 frames have higher raw scores (90..86 > 68).
+    const std::vector<double> tripod_prompted_expected{10.00, 30.00, 12.00, 14.50, 17.00};
+    EXPECT_EQ(select_striking_frames(tripod_clip, /*prompt_active=*/true),
+              tripod_prompted_expected);
+
+    // Unprompted mode selects the exact same 5 frames in ascending chronological order.
+    const std::vector<double> tripod_unprompted_expected{10.00, 12.00, 14.50, 17.00, 30.00};
+    EXPECT_EQ(select_striking_frames(tripod_clip, /*prompt_active=*/false),
+              tripod_unprompted_expected);
 }
 
 // TextRegionDetector
