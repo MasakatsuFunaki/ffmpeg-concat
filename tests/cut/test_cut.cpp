@@ -2,6 +2,9 @@
 
 #include "av/frame_grabber.h"
 #include "av/media_probe.h"
+#include "av/transcoder.h"
+#include "core/scoped_handle.h"
+#include "ffmpeg/progress_reporter.h"
 #include "support/cli_runner.hpp"
 #include "support/media_assertions.hpp"
 #include "support/test_sandbox.hpp"
@@ -9,15 +12,28 @@
 #include <gtest/gtest.h>
 #include <opencv2/core.hpp>
 #include <opencv2/imgcodecs.hpp>
+#include <opencv2/imgproc.hpp>
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <format>
+#include <fstream>
+#include <memory>
 #include <span>
 #include <string>
 #include <string_view>
+#include <system_error>
+#include <utility>
 #include <vector>
+
+extern "C" {
+#include <libavcodec/packet.h>
+#include <libavformat/avformat.h>
+#include <libavutil/mathematics.h>
+}
 
 namespace {
 
@@ -444,6 +460,573 @@ TEST(CutComponentTest, UnicodeNonAsciiPathsCutLosslesslyAndPreserveInput) {
     ASSERT_FALSE(end_frame.empty());
     EXPECT_EQ(src_info.width, end_frame.cols);
     EXPECT_EQ(src_info.height, end_frame.rows);
+}
+
+[[nodiscard]] fs::path current_cut_test_bin_dir() {
+#ifdef _WIN32
+    std::wstring buf(1024, L'\0');
+    const DWORD len = ::GetModuleFileNameW(nullptr, buf.data(), static_cast<DWORD>(buf.size()));
+    if (len == 0 || len >= buf.size()) {
+        return fs::current_path();
+    }
+    buf.resize(len);
+    return fs::path(buf).parent_path();
+#else
+    std::error_code ec;
+    const fs::path self = fs::read_symlink("/proc/self/exe", ec);
+    return (!ec && !self.empty()) ? self.parent_path() : fs::current_path();
+#endif
+}
+
+struct Mp4MuxOutDeleter {
+    void operator()(AVFormatContext* fmt) const noexcept {
+        if (!fmt) {
+            return;
+        }
+        if (fmt->pb && fmt->oformat && !(fmt->oformat->flags & AVFMT_NOFILE)) {
+            avio_closep(&fmt->pb);
+        }
+        avformat_free_context(fmt);
+    }
+};
+
+[[nodiscard]] bool mux_video_with_donor_audio(
+    const fs::path& video_mp4,
+    const fs::path& audio_donor_mp4,
+    const fs::path& dst_mp4,
+    double max_duration_sec) {
+    using AvInputPtr = core::UniqueHandle<AVFormatContext, avformat_close_input>;
+    using AvOutputPtr = std::unique_ptr<AVFormatContext, Mp4MuxOutDeleter>;
+    using AvPacketPtr = core::UniqueHandle<AVPacket, av_packet_free>;
+
+    const std::string v_u8 = path_to_utf8(video_mp4);
+    const std::string a_u8 = path_to_utf8(audio_donor_mp4);
+    const std::string out_u8 = path_to_utf8(dst_mp4);
+
+    AvInputPtr v_fmt;
+    if (avformat_open_input(core::out_ptr(v_fmt), v_u8.c_str(), nullptr, nullptr) < 0) {
+        return false;
+    }
+    if (!v_fmt || avformat_find_stream_info(v_fmt.get(), nullptr) < 0) {
+        return false;
+    }
+    const int v_idx = av_find_best_stream(v_fmt.get(), AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
+    if (v_idx < 0) {
+        return false;
+    }
+
+    AvInputPtr a_fmt;
+    if (avformat_open_input(core::out_ptr(a_fmt), a_u8.c_str(), nullptr, nullptr) < 0) {
+        return false;
+    }
+    if (!a_fmt || avformat_find_stream_info(a_fmt.get(), nullptr) < 0) {
+        return false;
+    }
+    const int a_idx = av_find_best_stream(a_fmt.get(), AVMEDIA_TYPE_AUDIO, -1, -1, nullptr, 0);
+    if (a_idx < 0) {
+        return false;
+    }
+
+    if (dst_mp4.has_parent_path()) {
+        std::error_code ec_dir;
+        fs::create_directories(dst_mp4.parent_path(), ec_dir);
+    }
+    AVFormatContext* raw_out = nullptr;
+    if (avformat_alloc_output_context2(&raw_out, nullptr, "mp4", out_u8.c_str()) < 0 || !raw_out) {
+        return false;
+    }
+    AvOutputPtr out_fmt(raw_out);
+
+    const AVStream* v_in = v_fmt->streams[v_idx];
+    AVStream* v_out = avformat_new_stream(out_fmt.get(), nullptr);
+    if (!v_out || avcodec_parameters_copy(v_out->codecpar, v_in->codecpar) < 0) {
+        return false;
+    }
+    v_out->codecpar->codec_tag = 0;
+    v_out->time_base = v_in->time_base;
+    v_out->avg_frame_rate = v_in->avg_frame_rate;
+    v_out->r_frame_rate = v_in->r_frame_rate;
+
+    const AVStream* a_in = a_fmt->streams[a_idx];
+    AVStream* a_out = avformat_new_stream(out_fmt.get(), nullptr);
+    if (!a_out || avcodec_parameters_copy(a_out->codecpar, a_in->codecpar) < 0) {
+        return false;
+    }
+    a_out->codecpar->codec_tag = 0;
+    a_out->time_base = a_in->time_base;
+
+    if (!(out_fmt->oformat->flags & AVFMT_NOFILE)) {
+        if (avio_open(&out_fmt->pb, out_u8.c_str(), AVIO_FLAG_WRITE) < 0) {
+            return false;
+        }
+    }
+    if (avformat_write_header(out_fmt.get(), nullptr) < 0) {
+        return false;
+    }
+
+    AvPacketPtr pkt{av_packet_alloc()};
+    if (!pkt) {
+        return false;
+    }
+    while (av_read_frame(v_fmt.get(), pkt.get()) >= 0) {
+        if (pkt->stream_index == v_idx) {
+            pkt->stream_index = 0;
+            pkt->pos = -1;
+            av_packet_rescale_ts(pkt.get(), v_in->time_base, v_out->time_base);
+            if (av_interleaved_write_frame(out_fmt.get(), pkt.get()) < 0) {
+                av_packet_unref(pkt.get());
+                return false;
+            }
+        } else {
+            av_packet_unref(pkt.get());
+        }
+    }
+
+    std::int64_t a_origin_dts = AV_NOPTS_VALUE;
+    std::int64_t last_out_dts = AV_NOPTS_VALUE;
+    const std::int64_t max_a_span = av_rescale_q(
+        static_cast<std::int64_t>(max_duration_sec * 1000000.0),
+        AVRational{1, 1000000},
+        a_in->time_base);
+    while (av_read_frame(a_fmt.get(), pkt.get()) >= 0) {
+        if (pkt->stream_index != a_idx) {
+            av_packet_unref(pkt.get());
+            continue;
+        }
+        const std::int64_t raw_dts = (pkt->dts != AV_NOPTS_VALUE) ? pkt->dts : pkt->pts;
+        if (raw_dts == AV_NOPTS_VALUE) {
+            av_packet_unref(pkt.get());
+            continue;
+        }
+        if (a_origin_dts == AV_NOPTS_VALUE) {
+            a_origin_dts = raw_dts;
+        }
+        const std::int64_t rel_dts = raw_dts - a_origin_dts;
+        if (rel_dts < 0) {
+            av_packet_unref(pkt.get());
+            continue;
+        }
+        if (rel_dts >= max_a_span) {
+            av_packet_unref(pkt.get());
+            break;
+        }
+        pkt->dts = rel_dts;
+        pkt->pts = (pkt->pts != AV_NOPTS_VALUE)
+                       ? std::max<std::int64_t>(rel_dts, pkt->pts - a_origin_dts)
+                       : rel_dts;
+        pkt->stream_index = 1;
+        pkt->pos = -1;
+        av_packet_rescale_ts(pkt.get(), a_in->time_base, a_out->time_base);
+        if (last_out_dts != AV_NOPTS_VALUE && pkt->dts <= last_out_dts) {
+            pkt->dts = last_out_dts + 1;
+            if (pkt->pts < pkt->dts) {
+                pkt->pts = pkt->dts;
+            }
+        }
+        last_out_dts = pkt->dts;
+        if (av_interleaved_write_frame(out_fmt.get(), pkt.get()) < 0) {
+            av_packet_unref(pkt.get());
+            return false;
+        }
+    }
+
+    return av_write_trailer(out_fmt.get()) == 0;
+}
+
+[[nodiscard]] bool encode_cut_frames_to_mp4(
+    const ScopedTempDir& sandbox,
+    std::string_view tag,
+    std::span<const cv::Mat> frames,
+    int fps,
+    const fs::path& dst_mp4,
+    const fs::path& optional_audio_donor = {}) {
+    if (frames.empty() || fps <= 0) {
+        return false;
+    }
+    const int width = frames.front().cols;
+    const int height = frames.front().rows;
+    const fs::path frames_dir = sandbox.create_subdir(std::string(tag) + "_bmp");
+    std::vector<std::uint8_t> bmp_bytes;
+    for (std::size_t idx = 0; idx < frames.size(); ++idx) {
+        const cv::Mat& bgr = frames[idx];
+        if (bgr.cols != width || bgr.rows != height || bgr.type() != CV_8UC3) {
+            std::error_code ec_rm;
+            fs::remove_all(frames_dir, ec_rm);
+            return false;
+        }
+        bmp_bytes.clear();
+        if (!cv::imencode(".bmp", bgr, bmp_bytes) || bmp_bytes.empty()) {
+            std::error_code ec_rm;
+            fs::remove_all(frames_dir, ec_rm);
+            return false;
+        }
+        const fs::path bmp_path = frames_dir / std::format("frame_{:04d}.bmp", idx);
+        std::ofstream out(bmp_path, std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(bmp_bytes.data()),
+                  static_cast<std::streamsize>(bmp_bytes.size()));
+        if (!out) {
+            std::error_code ec_rm;
+            fs::remove_all(frames_dir, ec_rm);
+            return false;
+        }
+    }
+
+    const double total_sec = static_cast<double>(frames.size()) / static_cast<double>(fps);
+    const fs::path video_target =
+        optional_audio_donor.empty() ? dst_mp4 : sandbox.child(std::string(tag) + "_vid_only.mp4");
+
+    av::TranscodeRequest req;
+    req.inputs = {frames_dir / "frame_%04d.bmp"};
+    req.output = video_target;
+    req.filter_description = std::format(
+        "[in0v]setpts=(25.0/{0})*PTS+0.5,fps={0}/1,format=yuv420p[outv]",
+        fps);
+    req.video_encoder = "libx264";
+    req.video_options = {
+        {"crf", "15"},
+        {"preset", "ultrafast"},
+        {"x264-params", "keyint=5:min-keyint=1"},
+    };
+    req.audio_copy = false;
+    NullProgressReporter progress;
+    bool ok = av::transcode(req, progress, total_sec);
+
+    std::error_code ec_bmp;
+    fs::remove_all(frames_dir, ec_bmp);
+
+    if (ok && !optional_audio_donor.empty()) {
+        ok = mux_video_with_donor_audio(video_target, optional_audio_donor, dst_mp4, total_sec);
+        std::error_code ec_vid;
+        fs::remove(video_target, ec_vid);
+    }
+    return ok;
+}
+
+TEST(CutComponentTest, NeuralCutCliFaultsZeroDeadAirAndAllDeadAirFailCleanly) {
+    const fs::path fixture = require_fixture(kFixtureUniformClip1);
+    ASSERT_TRUE(fs::is_regular_file(fixture));
+
+    ScopedTempDir sandbox("cut_neural_faults");
+    const fs::path in_dir = sandbox.create_subdir("in");
+    const fs::path valid_clip = sandbox.copy_in(fixture, "in/valid.mp4");
+    const FileSnapshot valid_snap(valid_clip);
+
+    const fs::path missing_model = sandbox.child("missing_vision.ffnv");
+    const fs::path corrupt_model = sandbox.write_text("corrupt_vision.ffnv", "FFNZ_corrupt");
+
+    struct NeuralFaultCase {
+        std::string_view label;
+        std::vector<std::string> extra_args;
+    };
+    const std::vector<NeuralFaultCase> fault_cases{
+        {"missing_all_mode_flags", {}},
+        {"start_without_end", {"-s", "0.5"}},
+        {"end_without_start", {"-e", "1.5"}},
+        {"auto_dead_air_with_manual_start_end", {"--auto-dead-air", "-s", "0.2", "-e", "1.0"}},
+        {"min_dead_air_without_auto_dead_air", {"-s", "0.2", "-e", "1.0", "--min-dead-air", "0.5"}},
+        {"zero_min_dead_air", {"--auto-dead-air", "--min-dead-air", "0"}},
+        {"negative_min_dead_air", {"--auto-dead-air", "--min-dead-air=-0.5"}},
+        {"invalid_blur_region_target", {"--blur-region", "vehicles"}},
+        {"empty_blur_region_target", {"--blur-region", ""}},
+        {"neural_model_without_neural_mode",
+         {"-s", "0.2", "-e", "1.0", "--neural-model", path_to_utf8(corrupt_model)}},
+        {"whitespace_neural_model", {"--auto-dead-air", "--neural-model", "   "}},
+        {"missing_neural_model_auto_dead_air",
+         {"--auto-dead-air", "--neural-model", path_to_utf8(missing_model)}},
+        {"corrupt_neural_model_blur_region",
+         {"--blur-region", "text", "--neural-model", path_to_utf8(corrupt_model)}},
+    };
+
+    for (const auto& tc : fault_cases) {
+        SCOPED_TRACE(std::string(tc.label));
+        const fs::path out_dir = sandbox.create_subdir(std::string("bad_") + std::string(tc.label));
+        const fs::path out_file = out_dir / "blocked.mp4";
+        std::vector<std::string> args{
+            "cut",
+            "-i", path_to_utf8(valid_clip),
+            "-o", path_to_utf8(out_file),
+        };
+        args.insert(args.end(), tc.extra_args.begin(), tc.extra_args.end());
+        EXPECT_EQ(run_tool_app<CutApp>(std::span<const std::string>{args}), 1);
+        EXPECT_TRUE(list_all_entries(out_dir).empty());
+    }
+
+    // Synthesize (a) a 3.0s continuous high-motion clip (0 dead air) and (b) a 3.0s 100% black clip.
+    constexpr int kFps = 10;
+    std::vector<cv::Mat> active_only_frames;
+    std::vector<cv::Mat> all_black_frames;
+    active_only_frames.reserve(30);
+    all_black_frames.reserve(30);
+    for (int f = 0; f < 30; ++f) {
+        cv::Mat active(360, 640, CV_8UC3);
+        for (int r = 0; r < active.rows; ++r) {
+            auto* row = active.ptr<cv::Vec3b>(r);
+            for (int c = 0; c < active.cols; ++c) {
+                const bool tile = (((r + f * 17) / 20) + ((c + f * 23) / 20)) % 2 == 0;
+                row[c] = tile ? cv::Vec3b(30, 180, 240) : cv::Vec3b(210, 60, 110);
+            }
+        }
+        active_only_frames.push_back(std::move(active));
+        all_black_frames.emplace_back(360, 640, CV_8UC3, cv::Scalar(0, 0, 0));
+    }
+
+    const fs::path active_clip = sandbox.child("in/active_only.mp4");
+    const fs::path black_clip = sandbox.child("in/all_black.mp4");
+    ASSERT_TRUE(encode_cut_frames_to_mp4(sandbox, "active_only", active_only_frames, kFps, active_clip));
+    ASSERT_TRUE(encode_cut_frames_to_mp4(sandbox, "all_black", all_black_frames, kFps, black_clip));
+
+    const fs::path zero_da_dir = sandbox.create_subdir("out_zero_dead_air");
+    EXPECT_EQ(run_tool_app<CutApp>({
+                  "cut",
+                  "-i", path_to_utf8(active_clip),
+                  "-o", path_to_utf8(zero_da_dir / "out.mp4"),
+                  "--auto-dead-air",
+              }),
+              1);
+    EXPECT_TRUE(list_all_entries(zero_da_dir).empty());
+
+    const fs::path full_da_dir = sandbox.create_subdir("out_all_dead_air");
+    EXPECT_EQ(run_tool_app<CutApp>({
+                  "cut",
+                  "-i", path_to_utf8(black_clip),
+                  "-o", path_to_utf8(full_da_dir / "out.mp4"),
+                  "--auto-dead-air",
+              }),
+              1);
+    EXPECT_TRUE(list_all_entries(full_da_dir).empty());
+    EXPECT_TRUE(valid_snap.is_unchanged());
+}
+
+TEST(CutComponentTest, AutoDeadAirCutsInterleavedBlackAndStaticSpansLosslessly) {
+    // Sparse non-monotonic [Active1 (0..2.5s), Black (2.5..4.5s), Active2 (4.5..7.0s),
+    // Black/Loading (7.0..8.5s), Active3 (8.5..11.0s)] = 11.0s total (~3.5s dead air).
+    constexpr int kFps = 10;
+    constexpr int kWidth = 640;
+    constexpr int kHeight = 360;
+
+    ScopedTempDir sandbox("cut_auto_dead_air");
+    ScopedTempDir scratch("cut_auto_dead_air_frames");
+    std::vector<cv::Mat> frames;
+    frames.reserve(110);
+
+    for (int f = 0; f < 110; ++f) {
+        const double t = static_cast<double>(f) / static_cast<double>(kFps);
+        const bool is_dead_air = (t >= 2.5 && t < 4.5) || (t >= 7.0 && t < 8.5);
+        cv::Mat img(kHeight, kWidth, CV_8UC3);
+        if (is_dead_air) {
+            img.setTo(cv::Scalar(2, 2, 2));
+        } else {
+            for (int r = 0; r < kHeight; ++r) {
+                auto* row = img.ptr<cv::Vec3b>(r);
+                for (int c = 0; c < kWidth; ++c) {
+                    const bool band = (((r + f * 15) / 24) + ((c + f * 19) / 24)) % 2 == 0;
+                    row[c] = band ? cv::Vec3b(45, 200, 245) : cv::Vec3b(225, 90, 55);
+                }
+            }
+        }
+        frames.push_back(std::move(img));
+    }
+
+    const fs::path main_fixture = require_fixture(kFixtureMainVideo);
+    const fs::path src_video = sandbox.child("source_dead_air.mp4");
+    ASSERT_TRUE(encode_cut_frames_to_mp4(
+        sandbox, "dead_air_src", frames, kFps, src_video, main_fixture));
+    const FileSnapshot src_snap(src_video);
+    const av::MediaInfo src_info = probe_valid_media(src_video);
+    ASSERT_TRUE(src_info.ok);
+
+    const fs::path cut_dir = sandbox.create_subdir("cut_out");
+    const fs::path cut_file = cut_dir / "cleaned.mp4";
+    ASSERT_EQ(run_tool_app<CutApp>({
+                  "cut",
+                  "-i", path_to_utf8(src_video),
+                  "-o", path_to_utf8(cut_file),
+                  "--auto-dead-air",
+                  "--min-dead-air", "0.8",
+              }),
+              0);
+    EXPECT_TRUE(src_snap.is_unchanged());
+    ASSERT_EQ(list_all_entries(cut_dir).size(), 1u)
+        << "Expected exact single output file with zero leftover _cut_part_* temp files";
+
+    const av::MediaInfo cut_info = probe_valid_media(
+        cut_file,
+        MediaExpectation{
+            .video_codec = "h264",
+            .audio_codec = "aac",
+            .width = kWidth,
+            .height = kHeight,
+            .has_video = true,
+            .has_audio = true,
+        });
+    ASSERT_TRUE(cut_info.ok);
+    EXPECT_GT(cut_info.duration_sec, 5.0);
+    EXPECT_LT(cut_info.duration_sec, src_info.duration_sec - 2.0)
+        << "Auto-dead-air cut should remove ~3.5s of dead-air intervals";
+
+    // Sampled frames across the reassembled video must be bright active scenes, not black.
+    const cv::Mat mid_frame =
+        decode_frame_bgr(cut_file, cut_info.duration_sec * 0.5, scratch, "clean_mid.jpg");
+    ASSERT_FALSE(mid_frame.empty());
+    const cv::Scalar mid_mean = cv::mean(mid_frame);
+    EXPECT_GT((mid_mean[0] + mid_mean[1] + mid_mean[2]) / 3.0, 40.0);
+
+    // Also verify --auto-dead-air --blur + explicit --neural-model preserves full duration.
+    const fs::path staged_ffnv = current_cut_test_bin_dir() / "test_vision_bundle.ffnv";
+    ASSERT_TRUE(fs::is_regular_file(staged_ffnv));
+    const fs::path custom_ffnv = sandbox.copy_in(staged_ffnv, "custom_vision.ffnv");
+    const fs::path blur_dir = sandbox.create_subdir("blur_out");
+    const fs::path blur_file = blur_dir / "dead_air_blurred.mp4";
+    ASSERT_EQ(run_tool_app<CutApp>({
+                  "cut",
+                  "-i", path_to_utf8(src_video),
+                  "-o", path_to_utf8(blur_file),
+                  "--auto-dead-air",
+                  "--blur",
+                  "--neural-model", path_to_utf8(custom_ffnv),
+              }),
+              0);
+    const av::MediaInfo blur_info = probe_valid_media(
+        blur_file,
+        MediaExpectation{
+            .video_codec = "h264",
+            .audio_codec = "aac",
+            .width = kWidth,
+            .height = kHeight,
+            .has_video = true,
+            .has_audio = true,
+            .expected_duration_sec = src_info.duration_sec,
+            .duration_tolerance_sec = 0.6,
+        });
+    EXPECT_TRUE(blur_info.ok);
+    EXPECT_TRUE(src_snap.is_unchanged());
+}
+
+TEST(CutComponentTest, BlurRegionPixelizesTargetBoxesWhilePreservingCrispBackground) {
+    constexpr int kFps = 10;
+    constexpr int kWidth = 640;
+    constexpr int kHeight = 360;
+    const cv::Rect kCrispCheckerRoi(16, 16, 112, 96);
+    const cv::Rect kSubtitleBannerRoi(120, 272, 400, 56);
+
+    ScopedTempDir sandbox("cut_blur_region");
+    ScopedTempDir scratch("cut_blur_region_frames");
+
+    std::vector<cv::Mat> frames;
+    frames.reserve(40);
+    for (int f = 0; f < 40; ++f) {
+        cv::Mat img(kHeight, kWidth, CV_8UC3, cv::Scalar(68, 82, 96));
+
+        // 1. Crisp 16x16 macroblock-aligned reference checkerboard in top-left background.
+        for (int r = kCrispCheckerRoi.y; r < kCrispCheckerRoi.y + kCrispCheckerRoi.height; ++r) {
+            auto* row = img.ptr<cv::Vec3b>(r);
+            for (int c = kCrispCheckerRoi.x; c < kCrispCheckerRoi.x + kCrispCheckerRoi.width; ++c) {
+                const bool even = (((r / 16) + (c / 16)) % 2) == 0;
+                row[c] = even ? cv::Vec3b(25, 25, 235) : cv::Vec3b(235, 235, 25);
+            }
+        }
+
+        // 2. Bold English text banner at bottom.
+        cv::rectangle(img, kSubtitleBannerRoi, cv::Scalar(248, 248, 250), cv::FILLED);
+        cv::putText(img, "SECRET KEY 8492", cv::Point(138, 312),
+                    cv::FONT_HERSHEY_DUPLEX, 1.15, cv::Scalar(12, 12, 16), 4, cv::LINE_AA);
+
+        frames.push_back(std::move(img));
+    }
+
+    const fs::path main_fixture = require_fixture(kFixtureMainVideo);
+    const fs::path src_video = sandbox.child("region_source.mp4");
+    ASSERT_TRUE(encode_cut_frames_to_mp4(
+        sandbox, "region_src", frames, kFps, src_video, main_fixture));
+    const FileSnapshot src_snap(src_video);
+    const av::MediaInfo src_info = probe_valid_media(src_video);
+    ASSERT_TRUE(src_info.ok);
+
+    // Case A: Full-timeline --blur-region text (omitted -s/-e implies [0, duration] + blur mode).
+    const fs::path full_out = sandbox.child("out_full/text_redacted.mp4");
+    ASSERT_EQ(run_tool_app<CutApp>({
+                  "cut",
+                  "-i", path_to_utf8(src_video),
+                  "-o", path_to_utf8(full_out),
+                  "--blur-region", "text",
+                  "--blur-strength", "28",
+              }),
+              0);
+    EXPECT_TRUE(src_snap.is_unchanged());
+
+    const av::MediaInfo full_info = probe_valid_media(
+        full_out,
+        MediaExpectation{
+            .video_codec = "h264",
+            .audio_codec = "aac",
+            .width = kWidth,
+            .height = kHeight,
+            .has_video = true,
+            .has_audio = true,
+            .expected_duration_sec = src_info.duration_sec,
+            .duration_tolerance_sec = 0.5,
+        });
+    ASSERT_TRUE(full_info.ok);
+
+    const cv::Mat src_mid = decode_frame_bgr(src_video, 2.0, scratch, "reg_src_mid.jpg");
+    const cv::Mat out_mid = decode_frame_bgr(full_out, 2.0, scratch, "reg_out_mid.jpg");
+    ASSERT_FALSE(src_mid.empty());
+    ASSERT_FALSE(out_mid.empty());
+
+    const double text_roi_diff =
+        mean_abs_pixel_diff(src_mid(kSubtitleBannerRoi), out_mid(kSubtitleBannerRoi));
+    const double bg_checker_diff =
+        mean_abs_pixel_diff(src_mid(kCrispCheckerRoi), out_mid(kCrispCheckerRoi));
+    EXPECT_GT(text_roi_diff, 4.0)
+        << "Detected text banner ROI was not pixelized by --blur-region text";
+    EXPECT_LT(bg_checker_diff, 4.5)
+        << "Unblurred background checkerboard degraded unexpectedly under --blur-region text";
+    EXPECT_GT(text_roi_diff, bg_checker_diff * 2.5)
+        << "--blur-region must pixelize ONLY detected target boxes, not the whole frame";
+
+    // Case B: Windowed -s 1.5 -e 3.5 --blur-region all --sound-off leaves t=0.4s text crisp.
+    const fs::path win_out = sandbox.child("out_win/windowed_redacted.mp4");
+    ASSERT_EQ(run_tool_app<CutApp>({
+                  "cut",
+                  "-i", path_to_utf8(src_video),
+                  "-o", path_to_utf8(win_out),
+                  "-s", "1.5",
+                  "-e", "3.5",
+                  "--blur-region", "all",
+                  "--blur-strength", "28",
+                  "--sound-off",
+              }),
+              0);
+    const av::MediaInfo win_info = probe_valid_media(
+        win_out,
+        MediaExpectation{
+            .video_codec = "h264",
+            .audio_codec = "aac",
+            .width = kWidth,
+            .height = kHeight,
+            .has_video = true,
+            .has_audio = true,
+            .expected_duration_sec = src_info.duration_sec,
+            .duration_tolerance_sec = 0.5,
+        });
+    ASSERT_TRUE(win_info.ok);
+
+    const cv::Mat src_early = decode_frame_bgr(src_video, 0.4, scratch, "reg_src_early.jpg");
+    const cv::Mat win_early = decode_frame_bgr(win_out, 0.4, scratch, "reg_win_early.jpg");
+    const cv::Mat win_inside = decode_frame_bgr(win_out, 2.5, scratch, "reg_win_inside.jpg");
+    ASSERT_FALSE(src_early.empty());
+    ASSERT_FALSE(win_early.empty());
+    ASSERT_FALSE(win_inside.empty());
+
+    const double early_text_diff =
+        mean_abs_pixel_diff(src_early(kSubtitleBannerRoi), win_early(kSubtitleBannerRoi));
+    const double inside_text_diff =
+        mean_abs_pixel_diff(src_mid(kSubtitleBannerRoi), win_inside(kSubtitleBannerRoi));
+    EXPECT_GT(inside_text_diff, 4.0);
+    EXPECT_LT(early_text_diff, 4.5)
+        << "Text ROI outside [-s 1.5, -e 3.5] must remain unblurred at t=0.4s";
+    EXPECT_GT(inside_text_diff, early_text_diff * 2.5);
+    EXPECT_TRUE(src_snap.is_unchanged());
 }
 
 }  // namespace

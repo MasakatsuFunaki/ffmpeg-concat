@@ -27,17 +27,17 @@ target_compile_definitions(transcode_lib PRIVATE ${PLATFORM_DEFS} TESTING_NO_MAI
 ffmpeg_tools_set_warnings(transcode_lib)
 
 add_library(cut_lib STATIC ${PROJECT_SOURCE_DIR}/src/cut/cut.cpp)
-target_link_libraries(cut_lib PUBLIC common Boost::program_options)
+target_link_libraries(cut_lib PUBLIC neural_vision common Boost::program_options)
 target_compile_definitions(cut_lib PRIVATE ${PLATFORM_DEFS} TESTING_NO_MAIN)
 ffmpeg_tools_set_warnings(cut_lib)
 
 add_library(split_lib STATIC ${PROJECT_SOURCE_DIR}/src/split/split.cpp)
-target_link_libraries(split_lib PUBLIC common Boost::program_options)
+target_link_libraries(split_lib PUBLIC neural_vision common Boost::program_options)
 target_compile_definitions(split_lib PRIVATE ${PLATFORM_DEFS} TESTING_NO_MAIN)
 ffmpeg_tools_set_warnings(split_lib)
 
 add_library(extract_lib STATIC ${PROJECT_SOURCE_DIR}/src/extract/extract.cpp)
-target_link_libraries(extract_lib PUBLIC extractcore common Boost::program_options ${TEST_OPENCV_LIBS} OpenSSL::Crypto)
+target_link_libraries(extract_lib PUBLIC extractcore neural_vision common Boost::program_options ${TEST_OPENCV_LIBS} OpenSSL::Crypto)
 target_compile_definitions(extract_lib PRIVATE ${PLATFORM_DEFS} TESTING_NO_MAIN)
 ffmpeg_tools_set_warnings(extract_lib)
 
@@ -65,6 +65,7 @@ endfunction()
 
 add_subdirectory(common)
 add_subdirectory(encode)
+add_subdirectory(neural)
 add_subdirectory(concat)
 add_subdirectory(transcode)
 add_subdirectory(cut)

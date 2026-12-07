@@ -1,0 +1,135 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 330" width="920" height="330">
+  <defs>
+    <linearGradient id="cardBg2" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0f172a"/>
+      <stop offset="100%" stop-color="#111c33"/>
+    </linearGradient>
+    <linearGradient id="nightSky" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#090d1a"/>
+      <stop offset="65%" stop-color="#13203d"/>
+      <stop offset="100%" stop-color="#1e293b"/>
+    </linearGradient>
+    <marker id="arrowEm" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#34d399"/>
+    </marker>
+  </defs>
+
+  <!-- Outer Card -->
+  <rect x="0" y="0" width="920" height="330" rx="16" fill="url(#cardBg2)"/>
+  <rect x="1" y="1" width="918" height="328" rx="15" fill="none" stroke="#334155" stroke-width="1.5"/>
+
+  <!-- Title -->
+  <text x="24" y="35" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="15.5" font-weight="700" fill="#f8fafc">AnyRes + Saliency-Foveated Patching: Crisp Details at 9× Lower Self-Attention Cost</text>
+
+  <!-- Panel 1: Global Grid (256x144 -> 16x9) -->
+  <rect x="22" y="54" width="286" height="254" rx="12" fill="#1e293b" stroke="#38bdf8" stroke-width="1.5"/>
+  <text x="36" y="76" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="12.5" font-weight="700" fill="#38bdf8">1. Global Context (256×144)</text>
+  <text x="36" y="92" font-family="ui-monospace, 'Cascadia Code', Consolas, monospace" font-size="10.5" fill="#94a3b8">16 × 9 = 144 patches (16×16 px)</text>
+
+  <!-- 16:9 Scene 1 (x=37..293, w=256; y=104..248, h=144) -->
+  <rect x="37" y="104" width="256" height="144" fill="url(#nightSky)" stroke="#38bdf8" stroke-width="1"/>
+  <!-- Soft clouds + ridge + moon + silhouette -->
+  <ellipse cx="222" cy="146" rx="34" ry="8" fill="#334155" fill-opacity="0.55"/>
+  <circle cx="229" cy="136" r="14" fill="#fef08a" fill-opacity="0.9"/>
+  <path d="M 37 224 Q 105 204 168 218 T 293 212 L 293 248 L 37 248 Z" fill="#0b1120"/>
+  <!-- Character silhouette -->
+  <circle cx="109" cy="196" r="5.5" fill="#020617" stroke="#94a3b8" stroke-width="0.8"/>
+  <path d="M 101 220 L 105 202 L 113 202 L 117 220 Z" fill="#020617" stroke="#94a3b8" stroke-width="0.8"/>
+  <!-- 16x9 grid lines (step 16px) -->
+  <g stroke="#38bdf8" stroke-opacity="0.30" stroke-width="0.75">
+    <line x1="53" y1="104" x2="53" y2="248"/><line x1="69" y1="104" x2="69" y2="248"/>
+    <line x1="85" y1="104" x2="85" y2="248"/><line x1="101" y1="104" x2="101" y2="248"/>
+    <line x1="117" y1="104" x2="117" y2="248"/><line x1="133" y1="104" x2="133" y2="248"/>
+    <line x1="149" y1="104" x2="149" y2="248"/><line x1="165" y1="104" x2="165" y2="248"/>
+    <line x1="181" y1="104" x2="181" y2="248"/><line x1="197" y1="104" x2="197" y2="248"/>
+    <line x1="213" y1="104" x2="213" y2="248"/><line x1="229" y1="104" x2="229" y2="248"/>
+    <line x1="245" y1="104" x2="245" y2="248"/><line x1="261" y1="104" x2="261" y2="248"/>
+    <line x1="277" y1="104" x2="277" y2="248"/>
+    <line x1="37" y1="120" x2="293" y2="120"/><line x1="37" y1="136" x2="293" y2="136"/>
+    <line x1="37" y1="152" x2="293" y2="152"/><line x1="37" y1="168" x2="293" y2="168"/>
+    <line x1="37" y1="184" x2="293" y2="184"/><line x1="37" y1="200" x2="293" y2="200"/>
+    <line x1="37" y1="216" x2="293" y2="216"/><line x1="37" y1="232" x2="293" y2="232"/>
+  </g>
+  <text x="36" y="271" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="11" fill="#cbd5e1">Preserves full composition &amp; lighting,</text>
+  <text x="36" y="288" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="11" fill="#94a3b8">but 2×2 pooling softens tiny moon/eyes.</text>
+
+  <!-- Plus Sign -->
+  <text x="317" y="184" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="22" font-weight="700" fill="#94a3b8">+</text>
+
+  <!-- Panel 2: Foveated Top-48 (512x288 -> 32x18 = 576 cells) -->
+  <rect x="338" y="54" width="286" height="254" rx="12" fill="#1e293b" stroke="#fbbf24" stroke-width="1.5"/>
+  <text x="352" y="76" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="12.5" font-weight="700" fill="#fbbf24">2. Saliency-Foveated Top-48 (512×288)</text>
+  <text x="352" y="92" font-family="ui-monospace, 'Cascadia Code', Consolas, monospace" font-size="10.5" fill="#94a3b8">Top 48 of 576 cells (32 × 18 grid)</text>
+
+  <!-- 16:9 Scene 2 (x=353..609, w=256; y=104..248, h=144; 8px = 1 cell) -->
+  <rect x="353" y="104" width="256" height="144" fill="url(#nightSky)" stroke="#fbbf24" stroke-width="1"/>
+  <ellipse cx="538" cy="146" rx="34" ry="8" fill="#334155" fill-opacity="0.5"/>
+  <circle cx="545" cy="136" r="14" fill="#fef08a"/>
+  <path d="M 353 224 Q 421 204 484 218 T 609 212 L 609 248 L 353 248 Z" fill="#0b1120"/>
+  <circle cx="425" cy="196" r="5.5" fill="#020617" stroke="#e2e8f0" stroke-width="1"/>
+  <path d="M 417 220 L 421 202 L 429 202 L 433 220 Z" fill="#020617" stroke="#f87171" stroke-width="1"/>
+
+  <!-- Subtle 8px subgrid (every 16px shown faintly to avoid clutter) -->
+  <g stroke="#475569" stroke-opacity="0.30" stroke-width="0.5">
+    <line x1="385" y1="104" x2="385" y2="248"/><line x1="417" y1="104" x2="417" y2="248"/>
+    <line x1="449" y1="104" x2="449" y2="248"/><line x1="481" y1="104" x2="481" y2="248"/>
+    <line x1="513" y1="104" x2="513" y2="248"/><line x1="545" y1="104" x2="545" y2="248"/>
+    <line x1="577" y1="104" x2="577" y2="248"/>
+    <line x1="353" y1="128" x2="609" y2="128"/><line x1="353" y1="152" x2="609" y2="152"/>
+    <line x1="353" y1="176" x2="609" y2="176"/><line x1="353" y1="200" x2="609" y2="200"/>
+    <line x1="353" y1="224" x2="609" y2="224"/>
+  </g>
+
+  <!-- Highlighted Top-48 Fovea 8x8 visual cells around Moon Rim, Clouds & Silhouette -->
+  <g fill="#fbbf24" fill-opacity="0.24" stroke="#fbbf24" stroke-width="1.3">
+    <!-- Moon rim cells -->
+    <rect x="529" y="120" width="8" height="8"/><rect x="537" y="120" width="8" height="8"/><rect x="545" y="120" width="8" height="8"/><rect x="553" y="120" width="8" height="8"/>
+    <rect x="529" y="128" width="8" height="8"/><rect x="553" y="128" width="8" height="8"/>
+    <rect x="529" y="136" width="8" height="8"/><rect x="553" y="136" width="8" height="8"/>
+    <rect x="529" y="144" width="8" height="8"/><rect x="537" y="144" width="8" height="8"/><rect x="545" y="144" width="8" height="8"/><rect x="553" y="144" width="8" height="8"/>
+    <!-- Cloud edge cells -->
+    <rect x="513" y="144" width="8" height="8"/><rect x="521" y="144" width="8" height="8"/><rect x="561" y="144" width="8" height="8"/>
+    <!-- Character head/scarf/silhouette cells -->
+    <rect x="417" y="188" width="8" height="8"/><rect x="425" y="188" width="8" height="8"/>
+    <rect x="417" y="196" width="8" height="8"/><rect x="425" y="196" width="8" height="8"/>
+    <rect x="417" y="204" width="8" height="8"/><rect x="425" y="204" width="8" height="8"/>
+    <rect x="417" y="212" width="8" height="8"/><rect x="425" y="212" width="8" height="8"/>
+    <!-- Horizon ridge high-contrast cells -->
+    <rect x="385" y="212" width="8" height="8"/><rect x="401" y="208" width="8" height="8"/>
+    <rect x="465" y="212" width="8" height="8"/><rect x="577" y="208" width="8" height="8"/>
+  </g>
+
+  <!-- In-scene micro-labels -->
+  <text x="362" y="122" font-family="ui-monospace, 'Cascadia Code', Consolas, monospace" font-size="9.5" fill="#94a3b8">Flat sky: G(L)≈0</text>
+  <text x="488" y="116" font-family="ui-monospace, 'Cascadia Code', Consolas, monospace" font-size="9.5" font-weight="700" fill="#fde047">Crisp rim: Top-48!</text>
+
+  <text x="352" y="271" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="11" fill="#cbd5e1">Zooms native 512×288 patches strictly onto</text>
+  <text x="352" y="288" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="11" fill="#fde047">sharp edges &amp; vivid chroma (G(L) + Sat).</text>
+
+  <!-- Arrow to Panel 3 -->
+  <line x1="628" y1="180" x2="652" y2="180" stroke="#34d399" stroke-width="2" marker-end="url(#arrowEm)"/>
+
+  <!-- Panel 3: Packed ViT Sequence & 9x Speedup -->
+  <rect x="658" y="54" width="240" height="254" rx="12" fill="#1e293b" stroke="#34d399" stroke-width="1.5"/>
+  <text x="672" y="76" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="12.5" font-weight="700" fill="#34d399">3. Packed ViT Sequence</text>
+  <text x="672" y="92" font-family="ui-monospace, 'Cascadia Code', Consolas, monospace" font-size="10.5" fill="#94a3b8">194 tokens × 512-D (12 layers)</text>
+
+  <!-- Token stack -->
+  <rect x="672" y="104" width="212" height="24" rx="5" fill="#3b2f1e" stroke="#fbbf24" stroke-width="1"/>
+  <text x="682" y="120" font-family="ui-monospace, 'Cascadia Code', Consolas, monospace" font-size="10" font-weight="600" fill="#fde047">[CLS_strike] + motion_4vec (1)</text>
+
+  <rect x="672" y="133" width="212" height="24" rx="5" fill="#2b2246" stroke="#a78bfa" stroke-width="1"/>
+  <text x="682" y="149" font-family="ui-monospace, 'Cascadia Code', Consolas, monospace" font-size="10" font-weight="600" fill="#ddd6fe">[CLS_sem] → 512-D unit v̂ (1)</text>
+
+  <rect x="672" y="162" width="212" height="28" rx="5" fill="#152c44" stroke="#38bdf8" stroke-width="1"/>
+  <text x="682" y="180" font-family="ui-monospace, 'Cascadia Code', Consolas, monospace" font-size="10.5" font-weight="600" fill="#7dd3fc">Global Patches (144 tokens)</text>
+
+  <rect x="672" y="195" width="212" height="28" rx="5" fill="#13332b" stroke="#34d399" stroke-width="1"/>
+  <text x="682" y="213" font-family="ui-monospace, 'Cascadia Code', Consolas, monospace" font-size="10.5" font-weight="600" fill="#6ee7b7">Foveated Top-48 (48 tokens)</text>
+
+  <!-- Speedup Math Box -->
+  <rect x="672" y="233" width="212" height="63" rx="8" fill="#0f172a" stroke="#34d399" stroke-opacity="0.6" stroke-width="1"/>
+  <text x="682" y="251" font-family="ui-monospace, 'Cascadia Code', Consolas, monospace" font-size="10" fill="#94a3b8">Full 512×288: 576² = 331,776</text>
+  <text x="682" y="267" font-family="ui-monospace, 'Cascadia Code', Consolas, monospace" font-size="10" fill="#cbd5e1">Foveated:     192² =  36,864</text>
+  <text x="682" y="286" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="11.5" font-weight="700" fill="#34d399">3× fewer patches → 9× faster O(N²)!</text>
+</svg>

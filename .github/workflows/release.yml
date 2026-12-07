@@ -116,6 +116,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          test -s "${{ matrix.install_dir }}/neural_models.ffnv"
           for tool in concat_videos transcode cut split extract; do
             bin="${{ matrix.install_dir }}/${tool}"
             echo "=== Verifying ${bin} ==="
@@ -154,20 +155,22 @@ jobs:
 
           $allowedPattern = '^(api-ms-win-[\w-]+|ext-ms-win-[\w-]+|msvcp140(_\w+)?|vcruntime140(_\w+)?|concrt140|ucrtbase|kernel32|kernelbase|ntdll|user32|gdi32|advapi32|shell32|shlwapi|ole32|oleaut32|combase|comdlg32|comctl32|imm32|ws2_32|wsock32|secur32|bcrypt|bcryptprimitives|crypt32|ncrypt|psapi|mfplat|mf|mfuuid|mfreadwrite|evr|msvfw32|avifil32|avicap32|winmm|synchronization|rpcrt4|iphlpapi|netapi32|userenv|version|dbghelp|dxgi|d3d11|cfgmgr32|powrprof|setupapi)\.dll$'
 
-          foreach ($tool in @('concat_videos', 'transcode', 'cut', 'split', 'extract')) {
-            $exe = "${{ matrix.install_dir }}/$tool.exe"
-            Write-Host "=== Verifying $exe ==="
-            if (-not (Test-Path $exe)) {
-              throw "Missing installed executable: $exe"
+          foreach ($artifact in @('concat_videos.exe', 'transcode.exe', 'cut.exe', 'split.exe', 'extract.exe', 'neural_models.dll', 'strikemamba_model.dll')) {
+            $bin = "${{ matrix.install_dir }}/$artifact"
+            Write-Host "=== Verifying $bin ==="
+            if (-not (Test-Path $bin)) {
+              throw "Missing installed deliverable: $bin"
             }
-            & $exe --help | Out-Null
-            if ($LASTEXITCODE -ne 0) {
-              throw "$exe --help exited with code $LASTEXITCODE"
+            if ($artifact.EndsWith('.exe')) {
+              & $bin --help | Out-Null
+              if ($LASTEXITCODE -ne 0) {
+                throw "$bin --help exited with code $LASTEXITCODE"
+              }
             }
 
-            $out = & $dumpbin /dependents $exe
+            $out = & $dumpbin /dependents $bin
             if ($LASTEXITCODE -ne 0) {
-              throw "dumpbin failed on $exe"
+              throw "dumpbin failed on $bin"
             }
             $inDeps = $false
             $dlls = @()
@@ -185,12 +188,12 @@ jobs:
               }
             }
             if ($dlls.Count -eq 0) {
-              throw "Could not parse DLL dependencies from dumpbin output for $exe"
+              throw "Could not parse DLL dependencies from dumpbin output for $bin"
             }
             Write-Host ("Dependencies: " + ($dlls -join ', '))
             $unexpected = $dlls | Where-Object { $_ -notmatch $allowedPattern }
             if ($unexpected) {
-              throw "Unexpected non-OS/CRT DLL dependencies in ${exe}: $($unexpected -join ', ')"
+              throw "Unexpected non-OS/CRT DLL dependencies in ${bin}: $($unexpected -join ', ')"
             }
           }
 

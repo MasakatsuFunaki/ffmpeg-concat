@@ -1,0 +1,86 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 320" width="920" height="320">
+  <defs>
+    <linearGradient id="cardBg4" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0f172a"/>
+      <stop offset="100%" stop-color="#111c33"/>
+    </linearGradient>
+    <marker id="vecBlue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#38bdf8"/>
+    </marker>
+    <marker id="vecRed" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#f87171"/>
+    </marker>
+    <marker id="vecGreen" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#34d399"/>
+    </marker>
+  </defs>
+
+  <!-- Outer Card -->
+  <rect x="0" y="0" width="920" height="320" rx="16" fill="url(#cardBg4)"/>
+  <rect x="1" y="1" width="918" height="318" rx="15" fill="none" stroke="#334155" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <text x="24" y="34" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="15.5" font-weight="700" fill="#f8fafc">Greedy Cholesky MAP-DPP: Parallelepiped Volume Rejects Duplicate Shots</text>
+
+  <!-- Left Card: Duplicate Shot (Rejected) -->
+  <rect x="22" y="52" width="426" height="250" rx="12" fill="#1e293b" stroke="#f87171" stroke-width="1.5"/>
+  <text x="38" y="75" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="13" font-weight="700" fill="#fca5a5">Case A: Same 2s Shot (Nearly Parallel Vectors)</text>
+
+  <!-- Math Readout Box A -->
+  <rect x="38" y="86" width="394" height="50" rx="8" fill="#2a1821" stroke="#f87171" stroke-opacity="0.55" stroke-width="1"/>
+  <text x="50" y="105" font-family="ui-monospace, 'Cascadia Code', Consolas, monospace" font-size="11" fill="#fecaca">cos θ = 0.95  ⇒  Area² = 1 − 0.95² = 0.0975</text>
+  <text x="50" y="124" font-family="ui-monospace, 'Cascadia Code', Consolas, monospace" font-size="10.5" font-weight="700" fill="#f87171">Tiny residual + hard ceiling (cos ≥ 0.88) → REJECTED</text>
+
+  <!-- 2D Axes A -->
+  <line x1="68" y1="272" x2="68" y2="156" stroke="#475569" stroke-width="1"/>
+  <line x1="68" y1="272" x2="412" y2="272" stroke="#475569" stroke-width="1"/>
+
+  <!-- Sliver Parallelogram A: O=(68,272), u1=(228,272), u2=(220,222), u1+u2=(380,222) -->
+  <polygon points="68,272 228,272 380,222 220,222" fill="#ef4444" fill-opacity="0.20" stroke="#f87171" stroke-width="1" stroke-dasharray="4 3"/>
+
+  <!-- Cholesky Residual d2 -->
+  <line x1="220" y1="222" x2="220" y2="272" stroke="#fbbf24" stroke-width="1.8" stroke-dasharray="3 2"/>
+  <text x="230" y="251" font-family="ui-monospace, 'Cascadia Code', Consolas, monospace" font-size="10.5" font-weight="700" fill="#fde047">d₂ = 0.31</text>
+
+  <!-- Vectors u1 and u2 -->
+  <line x1="68" y1="272" x2="224" y2="272" stroke="#38bdf8" stroke-width="2.5" marker-end="url(#vecBlue)"/>
+  <line x1="68" y1="272" x2="217" y2="223" stroke="#f87171" stroke-width="2.5" marker-end="url(#vecRed)"/>
+
+  <text x="114" y="290" font-family="ui-monospace, 'Cascadia Code', Consolas, monospace" font-size="10.5" font-weight="600" fill="#7dd3fc">u₁: Moon @ 12.0s</text>
+  <text x="108" y="208" font-family="ui-monospace, 'Cascadia Code', Consolas, monospace" font-size="10.5" font-weight="600" fill="#fca5a5">u₂: Moon @ 12.2s (duplicate)</text>
+
+  <!-- Right Card: Distinct Scenes (Selected) -->
+  <rect x="472" y="52" width="426" height="250" rx="12" fill="#1e293b" stroke="#34d399" stroke-width="1.5"/>
+  <text x="488" y="75" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="13" font-weight="700" fill="#6ee7b7">Case B: Distinct Moon Scenes (Wide Angle)</text>
+
+  <!-- Math Readout Box B -->
+  <rect x="488" y="86" width="394" height="50" rx="8" fill="#112e28" stroke="#34d399" stroke-opacity="0.65" stroke-width="1"/>
+  <text x="500" y="105" font-family="ui-monospace, 'Cascadia Code', Consolas, monospace" font-size="11" fill="#d1fae5">cos θ = 0.10  ⇒  Area² = 1 − 0.10² = 0.9900</text>
+  <text x="500" y="124" font-family="ui-monospace, 'Cascadia Code', Consolas, monospace" font-size="10.5" font-weight="700" fill="#34d399">10.2× larger Area² (d₃² = 0.99) → SELECTED FOR MOSAIC</text>
+
+  <!-- 2D Axes B -->
+  <line x1="518" y1="272" x2="518" y2="148" stroke="#475569" stroke-width="1"/>
+  <line x1="518" y1="272" x2="720" y2="272" stroke="#475569" stroke-width="1"/>
+
+  <!-- Wide Parallelogram B: O=(518,272), u1=(648,272), u3=(531,154), u1+u3=(661,154) -->
+  <polygon points="518,272 648,272 661,154 531,154" fill="#10b981" fill-opacity="0.22" stroke="#34d399" stroke-width="1.2" stroke-dasharray="4 3"/>
+
+  <!-- Cholesky Residual d3 -->
+  <line x1="531" y1="154" x2="531" y2="272" stroke="#fbbf24" stroke-width="1.8" stroke-dasharray="3 2"/>
+  <text x="539" y="218" font-family="ui-monospace, 'Cascadia Code', Consolas, monospace" font-size="10.5" font-weight="700" fill="#fde047">d₃ = 0.995</text>
+
+  <!-- Vectors u1 and u3 -->
+  <line x1="518" y1="272" x2="644" y2="272" stroke="#38bdf8" stroke-width="2.5" marker-end="url(#vecBlue)"/>
+  <line x1="518" y1="272" x2="531" y2="158" stroke="#34d399" stroke-width="2.5" marker-end="url(#vecGreen)"/>
+
+  <text x="546" y="290" font-family="ui-monospace, 'Cascadia Code', Consolas, monospace" font-size="10.5" font-weight="600" fill="#7dd3fc">u₁: Sky Moon @ 12.0s</text>
+  <text x="540" y="150" font-family="ui-monospace, 'Cascadia Code', Consolas, monospace" font-size="10.5" font-weight="600" fill="#6ee7b7">u₃: Lake Moon @ 48.5s</text>
+
+  <!-- Right Geometric Summary Note -->
+  <rect x="682" y="168" width="200" height="96" rx="8" fill="#0f172a" stroke="#334155" stroke-width="1"/>
+  <text x="694" y="188" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="11.5" font-weight="700" fill="#f8fafc">Incremental Cholesky</text>
+  <text x="694" y="207" font-family="ui-monospace, 'Cascadia Code', Consolas, monospace" font-size="10" fill="#cbd5e1">d_i² = L_ii − ‖c_i‖₂²</text>
+  <text x="694" y="226" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="10.5" fill="#94a3b8">Updates each candidate&apos;s</text>
+  <text x="694" y="242" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="10.5" fill="#94a3b8">orthogonal height in O(K)</text>
+  <text x="694" y="257" font-family="ui-monospace, 'Cascadia Code', Consolas, monospace" font-size="10" font-weight="600" fill="#38bdf8">Total: O(K²M), zero SVD</text>
+</svg>

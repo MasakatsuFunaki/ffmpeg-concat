@@ -55,4 +55,23 @@ if(BUILD_BENCHMARKS)
         BENCHMARK_DATA_DIR="${BENCHMARK_DATA_DIR}"
     )
     ffmpeg_tools_set_warnings(ffmpeg_tools_bench)
+
+    if(WIN32)
+        add_dependencies(ffmpeg_tools_bench strikemamba_model)
+        add_custom_command(TARGET ffmpeg_tools_bench POST_BUILD
+            COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+                "$<TARGET_FILE:strikemamba_model>"
+                "$<TARGET_FILE_DIR:ffmpeg_tools_bench>"
+            COMMENT "Staging strikemamba_model.dll beside ffmpeg_tools_bench"
+            VERBATIM
+        )
+        add_custom_target(stage_strikemamba_model_bench ALL
+            COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+                "$<TARGET_FILE:strikemamba_model>"
+                "$<TARGET_FILE_DIR:ffmpeg_tools_bench>"
+            DEPENDS strikemamba_model ffmpeg_tools_bench
+            COMMENT "Ensuring strikemamba_model.dll is up to date beside ffmpeg_tools_bench"
+            VERBATIM
+        )
+    endif()
 endif()

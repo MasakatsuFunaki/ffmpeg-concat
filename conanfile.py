@@ -12,6 +12,7 @@ class FFmpegToolsConan(ConanFile):
         self.requires("benchmark/1.8.5")
         self.requires("opencv/4.9.0")
         self.requires("openssl/3.2.1")
+        self.requires("zlib/1.3.1")
         self.requires("indicators/2.3")
         # FFmpeg static libav* libraries built from source with NVENC + libx264 +
         # libsvtav1 + libaom. Recipe lives in ./external/ffmpeg/ — register with

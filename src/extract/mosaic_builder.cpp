@@ -38,7 +38,8 @@ constexpr std::string_view kJpgExtension = ".jpg";
 bool MosaicBuilder::build(const fs::path& detect_dir,
                           const fs::path& mosaic_dir,
                           int mosaic_count,
-                          int mosaic_start) const {
+                          int mosaic_start,
+                          MosaicSelectionMode selection_mode) const {
     core::ScopedProfile prof("extract.mosaic.build");
 
     std::error_code ec;
@@ -53,7 +54,9 @@ bool MosaicBuilder::build(const fs::path& detect_dir,
     const std::string detect_fp =
         FingerprintCache::compute_dir_fingerprint(detect_dir, kStrikingPrefix);
     const std::string current_fp =
-        std::format("n={},p={}\n{}", mosaic_count, mosaic_start, detect_fp);
+        (selection_mode == MosaicSelectionMode::TopRanked)
+            ? std::format("n={},p={},m=top\n{}", mosaic_count, mosaic_start, detect_fp)
+            : std::format("n={},p={}\n{}", mosaic_count, mosaic_start, detect_fp);
 
     if (fs::exists(mosaic_file, ec)) {
         const std::string stored_fp = FingerprintCache::load(hash_file);
@@ -106,13 +109,19 @@ bool MosaicBuilder::build(const fs::path& detect_dir,
 
     std::vector<fs::path> selected_paths;
     selected_paths.reserve(static_cast<std::size_t>(mosaic_count));
-    for (const int i : std::views::iota(0, mosaic_count)) {
-        int idx = (mosaic_count == 1)
-                      ? 0
-                      : static_cast<int>(std::round(
-                            static_cast<double>(i) * (available - 1) / (mosaic_count - 1)));
-        idx = std::min(idx, available - 1);
-        selected_paths.push_back(subset[static_cast<std::size_t>(idx)]);
+    if (selection_mode == MosaicSelectionMode::TopRanked) {
+        for (const int i : std::views::iota(0, mosaic_count)) {
+            selected_paths.push_back(subset[static_cast<std::size_t>(i)]);
+        }
+    } else {
+        for (const int i : std::views::iota(0, mosaic_count)) {
+            int idx = (mosaic_count == 1)
+                          ? 0
+                          : static_cast<int>(std::round(
+                                static_cast<double>(i) * (available - 1) / (mosaic_count - 1)));
+            idx = std::min(idx, available - 1);
+            selected_paths.push_back(subset[static_cast<std::size_t>(idx)]);
+        }
     }
 
     std::vector<cv::Mat> decoded(selected_paths.size());

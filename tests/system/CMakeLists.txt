@@ -10,6 +10,11 @@ add_dependencies(test_system_st
     split
     extract
 )
+foreach(_stage_tgt IN ITEMS stage_neural_models_cut stage_neural_models_split stage_neural_models_extract)
+    if(TARGET ${_stage_tgt})
+        add_dependencies(test_system_st ${_stage_tgt})
+    endif()
+endforeach()
 
 set(ST_TOOL_PATHS_HEADER "${CMAKE_CURRENT_BINARY_DIR}/generated/$<CONFIG>/tool_paths.hpp")
 

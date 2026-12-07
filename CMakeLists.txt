@@ -5,7 +5,7 @@ cmake_minimum_required(VERSION 3.15)
 #   conan install . --build=missing
 # The generated toolchain is supplied via the CMake preset's toolchainFile.
 
-project(ffmpeg_tools VERSION 2.2.0 LANGUAGES CXX)
+project(ffmpeg_tools VERSION 2.3.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -17,9 +17,10 @@ endif()
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 include(CompilerWarnings)
 
-find_package(Boost REQUIRED COMPONENTS program_options log)
+find_package(Boost REQUIRED COMPONENTS program_options log json)
 find_package(OpenCV REQUIRED)
 find_package(OpenSSL REQUIRED)
+find_package(ZLIB REQUIRED)
 find_package(indicators REQUIRED)
 find_package(ffmpeg-nvenc REQUIRED)
 
@@ -117,6 +118,9 @@ target_link_libraries(common INTERFACE av_frame av_remux av_transcode)
 # Encoder Strategy/Factory library (used by transcode)
 add_subdirectory(src/encode)
 
+# Shared neural vision & temporal inference library (used by cut, split, extract)
+add_subdirectory(src/neural)
+
 # Tool executables
 add_subdirectory(src/concat)
 add_subdirectory(src/transcode)
@@ -147,10 +151,17 @@ else()
     set(CMAKE_INSTALL_PREFIX "${CMAKE_SOURCE_DIR}/install/linux" CACHE PATH "" FORCE)
 endif()
 
-# Executables. These are the whole deliverable now — the codecs are inside them,
-# so there is no bin/ffmpeg to ship and nothing to split into .part files.
+# Standalone CLI executables (plus companion strikemamba_model.dll & neural_models.dll
+# on Windows and neural_models.ffnv on Linux; no external ffmpeg binary).
 install(TARGETS concat_videos transcode cut split extract
         RUNTIME DESTINATION .)
+if(WIN32)
+    install(TARGETS strikemamba_model neural_models
+            RUNTIME DESTINATION .)
+else()
+    install(FILES "${NEURAL_MODELS_FFNV_FILE}"
+            DESTINATION .)
+endif()
 
 # Documentation
 install(FILES "${CMAKE_SOURCE_DIR}/README.md"

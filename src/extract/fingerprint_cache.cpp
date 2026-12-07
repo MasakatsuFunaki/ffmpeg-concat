@@ -113,9 +113,9 @@ std::string FingerprintCache::compute_dir_fingerprint(const fs::path& dir,
 }
 
 void FingerprintCache::save(const fs::path& hash_file, std::string_view fingerprint) {
-    std::ofstream ofs(hash_file);
+    std::ofstream ofs(hash_file, std::ios::binary | std::ios::trunc);
     if (ofs.is_open()) {
-        ofs << fingerprint;
+        ofs.write(fingerprint.data(), static_cast<std::streamsize>(fingerprint.size()));
     }
 }
 
@@ -125,11 +125,13 @@ std::string FingerprintCache::load(const fs::path& hash_file) {
         return {};
     }
 
-    std::ifstream ifs(hash_file);
+    std::ifstream ifs(hash_file, std::ios::binary);
     if (!ifs.is_open()) {
         return {};
     }
 
-    return std::string(std::istreambuf_iterator<char>(ifs),
-                       std::istreambuf_iterator<char>());
+    std::string raw((std::istreambuf_iterator<char>(ifs)),
+                    std::istreambuf_iterator<char>());
+    std::erase(raw, '\r');
+    return raw;
 }

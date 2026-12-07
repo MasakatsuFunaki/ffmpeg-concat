@@ -4,8 +4,8 @@ Five fast, self-contained C++20 CLI video tools — `concat_videos`, `transcode`
 
 Full NLE suites re-encode everything on export even for a simple trim or join, while raw `ffmpeg` filter/remux invocations are verbose and error-prone. **FFmpeg Codec Tools** wraps common video workflows into clean single-command executables with sane defaults:
 
-* **Zero external dependencies** — FFmpeg 7.1.4 (`libavformat`, `libavcodec`, `libavfilter`, `libavutil`, `libswscale`, `libswresample`), `libx264`, `libsvtav1`, `libaom-av1`, and NVIDIA `NVENC`/`CUDA` are **statically linked directly into each executable**. No external `ffmpeg` binary, no DLLs or `.so` files to install, and no subscriptions.
-* **Fast** — `concat_videos`, `cut` (default mode), and `split` use lossless stream copy with zero re-encoding; `transcode` uses NVIDIA `NVENC` + `CUDA`/`NVDEC` hardware acceleration when available with automatic CPU fallback.
+* **Self-contained deliverables** — FFmpeg 7.1.4 (`libavformat`, `libavcodec`, `libavfilter`, `libavutil`, `libswscale`, `libswresample`), `libx264`, `libsvtav1`, `libaom-av1`, NVIDIA `NVENC`/`NVDEC`, CPU SIMD **Neural Vision** (`FFNZ`/`FFNV v1`), and **StrikeMamba-XL** CUDA PTX kernels are **compiled directly into the executables**. Cross-platform CPU neural weights (`SpatialBoxNet`, `GlyphEmbedNet`, and `ShotChapterNet`) ship in a ~4 MiB companion `neural_models.dll` (Windows) or `neural_models.ffnv` (Linux) beside the tools; on Windows, the ~153 MiB **StrikeMamba-XL** (`FFMS v2`) weights ship in `strikemamba_model.dll` beside `extract.exe`. No external `ffmpeg` binary, no CUDA Toolkit installation, and no subscriptions.
+* **Fast** — `concat_videos`, `cut` (default and `--auto-dead-air` modes), and `split` (manual, `--auto-scenes`, and `--auto-chapters` modes) use lossless stream copy with zero re-encoding; `transcode` uses NVIDIA `NVENC` + `CUDA`/`NVDEC` hardware acceleration when available with automatic CPU fallback.
 * **Free & open source** — licensed under GPL-3.0, with no accounts and no telemetry.
 
 ---
@@ -14,8 +14,8 @@ Full NLE suites re-encode everything on export even for a simple trim or join, w
 
 Download the latest standalone archive for your platform from [**GitHub Releases**](https://github.com/MasakatsuFunaki/ffmpeg-concat/releases):
 
-* **Windows (x64):** `ffmpeg-tools-v2.2.0-windows-x64.zip`
-* **Linux (x64):** `ffmpeg-tools-v2.2.0-linux-x64.tar.gz`
+* **Windows (x64):** `ffmpeg-tools-v2.3.0-windows-x64.zip`
+* **Linux (x64):** `ffmpeg-tools-v2.3.0-linux-x64.tar.gz`
 
 Extract the archive anywhere (optionally add the folder to your `PATH`) and run the executables directly — nothing else needs to be installed. Running any tool with **no arguments** or with `--help` / `-h` displays its full CLI usage.
 
@@ -104,39 +104,44 @@ transcode.exe -i "clips\gameplay.mp4" -o encoded -e libx264 -q 23
 
 ### `cut`
 
-Removes one or more non-overlapping `[start, end]` time intervals from a video and reassembles the remaining segments via **lossless stream copy** (default), or keeps the full timeline and **pixelizes** those intervals (`--blur`).
+Removes manual `[start, end]` intervals or neural-detected dead-air spans from a video via **lossless stream copy** (default), pixelizes whole intervals (`--blur`), or selectively pixelizes **only** neural-detected faces, text, or chat/HUD boxes (`--blur-region`) while keeping the rest of every frame crisp.
 
 **Options:**
 
 | Flag | Description | Default |
 |---|---|---|
 | `--input, -i <file>` | Input video file (**required**) | — |
-| `--start, -s <sec...>` | Start time(s) of interval(s) in seconds, space-separated (**required**) | — |
-| `--end, -e <sec...>` | End time(s) of interval(s) in seconds, space-separated (**required**) | — |
+| `--start, -s <sec...>` | Start time(s) of interval(s) in seconds, space-separated (required unless `--auto-dead-air` or `--blur-region` is set) | — |
+| `--end, -e <sec...>` | End time(s) of interval(s) in seconds, space-separated (required with `--start`) | — |
+| `--auto-dead-air` | Auto-detect black fades, loading screens, pause menus, and static freezes via `ShotChapterNet` | off |
+| `--min-dead-air <sec>` | Minimum dead-air span duration in seconds (requires `--auto-dead-air`) | `0.75` |
 | `--output, -o <file>` | Output video file path | `<stem>_cut_<ts><ext>` or `<stem>_blur_<ts><ext>` alongside input |
 | `--blur, -b` | Pixelize the intervals instead of cutting them out (re-encodes video with `libx264`) | off |
-| `--blur-strength <int>` | Pixelization block size when `--blur` is active (higher = coarser blocks) | `30` |
-| `--sound-off` | Mute audio during blurred intervals (only with `--blur`) | off |
+| `--blur-region <target>` | Pixelize only detected `faces`, `text`, `chat`, or `all` regions via `SpatialBoxNet` (implies blur mode; applies to `-s/-e` windows or `[0, duration]` when omitted) | — |
+| `--blur-strength <int>` | Pixelization block size for `--blur` / `--blur-region` (higher = coarser blocks) | `30` |
+| `--sound-off` | Mute audio during blurred intervals (with `--blur` or `--blur-region`) | off |
+| `--neural-model <path>` | Override companion `neural_models.dll` / `neural_models.ffnv` (`FFNZ`/`FFNV v1` bundle) | companion model |
 | `--help, -h` | Show help message | — |
 
 **Modes:**
 * **Cut (default):** Extracts the kept gaps via lossless stream copy and concatenates them without re-encoding.
-* **Blur (`--blur, -b`):** Preserves full duration, pixelizes each `[start, end]` window via `libavfilter` + `libx264`, and stream-copies audio (or mutes the intervals when `--sound-off` is set).
+* **Auto Dead-Air (`--auto-dead-air`):** Samples the timeline on CPU with `ShotChapterNet` to discover dead-air intervals (`>= --min-dead-air` seconds) and cuts them out via lossless stream copy (or pixelizes them when combined with `--blur`).
+* **Whole-Frame Blur (`--blur, -b`):** Preserves full duration, pixelizes each `[start, end]` window via `libavfilter` + `libx264`, and stream-copies audio (or mutes the intervals when `--sound-off` is set).
+* **Spatial Region Blur (`--blur-region <faces|text|chat|all>`):** Tracks matching spatial boxes at ~4 fps, coalesces spatiotemporal tracks into even-aligned `gblur → scale → overlay` `libavfilter` chains, and pixelizes only the target boxes while preserving 100% crisp background detail.
 
 **Examples:**
 ```bat
 :: Windows
 cut.exe -i "videos\recording.mp4" -s 4 -e 10
-cut.exe -i "videos\recording.mp4" -s 4 15 -e 8 20
-cut.exe -i "videos\recording.mp4" -s 4 -e 10 --blur
-cut.exe -i "videos\recording.mp4" -s 4 15 30 -e 8 20 35 --blur --blur-strength 50
-cut.exe -i "videos\recording.mp4" -s 3 9 -e 5 11 --blur --sound-off -o "output\censored.mp4"
+cut.exe -i "videos\recording.mp4" --auto-dead-air --min-dead-air 1.0
+cut.exe -i "videos\recording.mp4" --blur-region faces
+cut.exe -i "videos\recording.mp4" -s 3 9 -e 5 11 --blur-region chat --blur-strength 40 --sound-off -o "output\redacted.mp4"
 ```
 ```bash
 # Linux
 ./cut -i videos/recording.mp4 -s 4 -e 10
-./cut -i videos/recording.mp4 -s 4 15 -e 8 20
-./cut -i videos/recording.mp4 -s 4 -e 10 --blur
+./cut -i videos/recording.mp4 --auto-dead-air
+./cut -i videos/recording.mp4 --blur-region all --blur-strength 32 -o output/redacted.mp4
 ./cut -i videos/recording.mp4 -s 3 9 -e 5 11 --blur --sound-off -o output/censored.mp4
 ```
 
@@ -144,7 +149,7 @@ cut.exe -i "videos\recording.mp4" -s 3 9 -e 5 11 --blur --sound-off -o "output\c
 
 ### `split`
 
-Splits a video into `N + 1` sequential parts at `N` split points **without re-encoding** (lossless stream copy). Supports both absolute timestamps from the start of the video and relative durations between splits.
+Splits a video into `N + 1` sequential parts **without re-encoding** (lossless stream copy) at manual timestamps or neural-detected shot/chapter boundaries.
 
 Writes `<stem>_part<1..N>_<YYYY-MM-DD_HH-MM-SS><ext>` into the output directory.
 
@@ -153,34 +158,40 @@ Writes `<stem>_part<1..N>_<YYYY-MM-DD_HH-MM-SS><ext>` into the output directory.
 | Flag | Description | Default |
 |---|---|---|
 | `--input, -i <file>` | Input video file (**required**) | — |
-| `--points, -p <sec...>` | Split points in seconds, space-separated (**required**) | — |
-| `--relative, -r` | Interpret each split point as relative to the previous split | off (absolute from start) |
+| `--points, -p <sec...>` | Manual split points in seconds, space-separated (required unless `--auto-scenes` or `--auto-chapters` is set) | — |
+| `--relative, -r` | Interpret each manual split point as relative to the previous split | off (absolute from start) |
+| `--auto-scenes` | Auto-detect shot cuts and gradual dissolves via `ShotChapterNet` | off |
+| `--auto-chapters` | Auto-detect major chapter, title, and fade-to-black transitions via `ShotChapterNet` | off |
+| `--min-part-sec <sec>` | Minimum part duration in seconds for `--auto-scenes` / `--auto-chapters` | `2.0` |
+| `--neural-model <path>` | Override companion `neural_models.dll` / `neural_models.ffnv` (`FFNZ`/`FFNV v1` bundle) | companion model |
 | `--output, -o <dir>` | Output directory for `<stem>_part<1..N>_<ts><ext>` | same directory as input |
 | `--help, -h` | Show help message | — |
 
 **Modes:**
 * **Absolute (default):** `-p 10 30 60` splits at `10s`, `30s`, and `60s` from `0s`.
 * **Relative (`--relative, -r`):** `-p 10 20 30 -r` splits at `10s`, `30s` (`10+20`), and `60s` (`30+30`).
+* **Neural Scenes / Chapters (`--auto-scenes` / `--auto-chapters`):** Runs `ShotChapterNet` on CPU at ~4 fps, applies non-maximum suppression enforcing `--min-part-sec` spacing, and splits via lossless stream copy.
 
 **Examples:**
 ```bat
 :: Windows
 split.exe -i "videos\lecture.mp4" -p 10 30
 split.exe -i "videos\lecture.mp4" -p 15 15 15 -r
-split.exe -i "videos\lecture.mp4" -p 10 30 60 -o parts
+split.exe -i "videos\episode.mp4" --auto-scenes -o parts
+split.exe -i "videos\lecture.mp4" --auto-chapters --min-part-sec 30 -o chapters
 ```
 ```bash
 # Linux
 ./split -i videos/lecture.mp4 -p 10 30
-./split -i videos/lecture.mp4 -p 15 15 15 -r
-./split -i videos/lecture.mp4 -p 10 30 60 -o parts
+./split -i videos/episode.mp4 --auto-scenes -o parts
+./split -i videos/lecture.mp4 --auto-chapters --min-part-sec 30 -o chapters
 ```
 
 ---
 
 ### `extract`
 
-Extracts JPEG frames, 1920×1080 summary mosaics, and deduplicated text crops from a single video file or every video in a directory (`mp4`, `avi`, `mkv`, `mov`, `wmv`, `flv`, `webm`, `ts`, `m4v`).
+Extracts JPEG frames, 1920×1080 summary mosaics, and deduplicated bilingual (**English + Japanese**) text crops from a single video file or every video in a directory (`mp4`, `avi`, `mkv`, `mov`, `wmv`, `flv`, `webm`, `ts`, `m4v`).
 
 **Options:**
 
@@ -189,17 +200,21 @@ Extracts JPEG frames, 1920×1080 summary mosaics, and deduplicated text crops fr
 | `--input, -i <path>` | Input directory of videos or path to a single video file (**required**) | — |
 | `--output, -o <dir>` | Output directory for extracted frames (**required**) | — |
 | `--image <N>` | Extract `N` equally-spaced frames across each video | — |
-| `--image-detect` | Auto-detect up to 100 visually striking frames per video (cached via SHA-256 `.detect_hash`) | off |
-| `--mosaic <N> [P]` | Build a 1920×1080 grid mosaic of `N` time-distributed striking frames starting from 1-indexed position `P` (default `1`; requires `--image-detect`; cached via `.mosaic_hash`) | — |
-| `--extract-text` | Detect and crop unique Latin/Western text regions via OpenCV MSER + perceptual deduplication | off |
+| `--image-detect` | Auto-detect up to 100 visually striking frames per video using **StrikeMamba-XL** on NVIDIA GPUs (`SM >= 8.0`, Windows x64; cached via `.detect_hash`) | off |
+| `--prompt <text>` | Rank and retrieve striking frames matching a natural-language query (implies `--image-detect`) | — |
+| `--negative-prompt <text>` | Penalize frames matching an unwanted concept (implies `--image-detect`) | — |
+| `--model <path>` | Override the default `strikemamba_model.dll` `FFMS v2` (`.ffms`) StrikeMamba-XL model bundle (requires detect mode) | `strikemamba_model.dll` |
+| `--mosaic <N> [P]` | Build a 1920×1080 grid mosaic of `N` time-distributed striking frames starting from 1-indexed position `P` (default `1`; requires detect mode; cached via `.mosaic_hash`) | — |
+| `--extract-text` | Detect, verify, and deduplicate unique English and Japanese (horizontal & vertical `tategaki`) text crops | off |
+| `--neural-model <path>` | Override companion `neural_models.dll` / `neural_models.ffnv` (`FFNZ`/`FFNV v1`) vision bundle (requires `--extract-text`) | companion model |
 | `--profile` | Print per-stage profiling summary after extraction | off |
 | `--help, -h` | Show help message | — |
 
-**Modes (at least one of `--image`, `--image-detect`, or `--extract-text` is required; all modes can run together):**
+**Modes (at least one of `--image`, `--image-detect`, `--prompt`, `--negative-prompt`, or `--extract-text` is required; all modes can run together):**
 * **`--image <N>`:** Seeks and decodes `N` evenly-spaced frames across the video duration.
-* **`--image-detect`:** Samples up to 500 candidate frames, scores each with OpenCV on sharpness, color saturation, contrast, and edge density, removes near-duplicates, and saves up to 100 time-ordered `striking_XXXX.jpg` frames. Stores a SHA-256 directory fingerprint in `.detect_hash` so repeat runs (e.g. tweaking `--mosaic`) skip re-extraction when frames are intact.
-* **`--mosaic <N> [P]`:** Selects `N` evenly-spaced images from detected striking frames starting at 1-indexed position `P` (default `1`), arranges them into a 1920×1080 grid (`mosaic.jpg`), and caches inputs in `.mosaic_hash`.
-* **`--extract-text`:** Samples frames at 1 fps, locates character regions using MSER (Maximally Stable Extremal Regions), filters candidate blocks by contrast, edge density, and connected components, and deduplicates crops so repeated subtitles/UI text are saved only once.
+* **`--image-detect` / `--prompt` / `--negative-prompt` (Windows x64, NVIDIA GPU `SM >= 8.0` required — no CPU fallback):** Lazy-loads `strikemamba_model.dll` from beside `extract.exe` (unless `--model <path>` is given) and runs the **StrikeMamba-XL** (`FFMS v2`) multimodal model via CUDA Driver API Tensor-Core PTX kernels (`nvcuda.dll`), saving up to 100 `striking_XXXX.jpg` frames (or top-32 ranked matches when `--prompt` is active) and caching digests in `.detect_hash`.
+* **`--mosaic <N> [P]`:** Selects `N` images from detected striking frames starting at 1-indexed position `P` (default `1`), arranges them into a 1920×1080 grid (`mosaic.jpg`), and caches inputs in `.mosaic_hash`.
+* **`--extract-text`:** Samples frames at 1 fps and runs `SpatialBoxNet` + bilingual MSER fallback (including vertical Japanese `tategaki` columns), verifies candidate crops via `GlyphEmbedNet` (`text_prob >= 0.50`, rejecting foliage/brick/texture false positives while accepting English and Kanji/Hiragana/Katakana), and deduplicates via `128-D` stroke-embedding cosine (`>= 0.72`) so repeated subtitles over moving video backgrounds collapse to a single crop while distinct sentences inside the same dialogue box stay separate. Gracefully falls back to classical MSER filtering when no companion neural model is present and `--neural-model` was not specified.
 
 **Output structure:**
 ```text
@@ -216,19 +231,14 @@ Extracts JPEG frames, 1920×1080 summary mosaics, and deduplicated text crops fr
 :: Windows
 extract.exe -i my_videos -o frames --image 10
 extract.exe -i my_videos -o frames --image-detect
-extract.exe -i my_videos -o frames --image-detect --mosaic 3
-extract.exe -i "clips\movie.mp4" -o frames --image-detect --mosaic 4 20
-extract.exe -i my_videos -o frames --extract-text
+extract.exe -i "clips\gameplay.mp4" -o frames --prompt "dramatic boss fight explosion" --negative-prompt "pause menu inventory"
+extract.exe -i "clips\anime.mp4" -o frames --extract-text
 extract.exe -i my_videos -o frames --image 5 --image-detect --mosaic 4 --extract-text
 ```
 ```bash
-# Linux
+# Linux (--image and neural EN+JP --extract-text run on CPU; StrikeMamba-XL --image-detect is Windows NVIDIA GPU only)
 ./extract -i my_videos -o frames --image 10
-./extract -i my_videos -o frames --image-detect
-./extract -i my_videos -o frames --image-detect --mosaic 3
-./extract -i clips/movie.mp4 -o frames --image-detect --mosaic 4 20
 ./extract -i my_videos -o frames --extract-text
-./extract -i my_videos -o frames --image 5 --image-detect --mosaic 4 --extract-text
 ```
 
 ---
@@ -238,7 +248,7 @@ extract.exe -i my_videos -o frames --image 5 --image-detect --mosaic 4 --extract
 ```text
 <repo_root>/
 ├── external/ffmpeg/   # Local Conan 2 recipe (ffmpeg-nvenc/7.1.4): static libav* + x264/SVT-AV1/aom/NVENC
-├── cmake/             # CMake helper modules & build configuration
+├── cmake/             # CMake helper modules & COFF blob packer
 ├── src/
 │   ├── common.h/.cpp  # ToolApp base class (Template Method) & FFmpegUtils facade
 │   ├── core/          # C++20 concepts, RAII handles, UTF-8 path utils, profiler & jthread pool
@@ -247,12 +257,14 @@ extract.exe -i my_videos -o frames --image 5 --image-detect --mosaic 4 --extract
 │   ├── ffmpeg/        # Domain Ffmpeg facade & ProgressReporter (PIMPL indicators progress bars)
 │   ├── media/         # Filename date parsing ("YYYY-MM-DD HH-MM-SS"), sorting & timestamp helpers
 │   ├── encode/        # EncoderCatalog runtime probe, EncoderProfile strategies & EncodePlan filter builder
-│   ├── extract/       # OpenCV frame extractors, scorer, MSER text detector, mosaic & SHA-256 cache
+│   ├── neural/        # Cross-platform CPU VisionSuite (SpatialBoxNet, GlyphEmbedNet, ShotChapterNet, FFNV v1)
+│   ├── extract/       # StrikeMamba-XL CUDA PTX scorer, NVDEC scanner, MAP-DPP, EN+JP text & mosaic
 │   ├── concat/        # concat_videos CLI
 │   ├── transcode/     # transcode CLI
 │   ├── cut/           # cut CLI
 │   ├── split/         # split CLI
 │   └── extract/       # extract CLI (main entrypoint)
+├── tools/             # StrikeMamba-XL (FFMS v2) & Neural Vision Suite (FFNV v1) PyTorch training pipelines
 ├── benchmark/         # Google Benchmark performance suite + GoogleTest profiler unit tests
 ├── tests/             # GoogleTest suites labeled by tier: UT (Unit), CT (Component) & ST (System E2E)
 ├── build.py           # Cross-platform Conan 2 + CMake build, test, benchmark & install driver
@@ -270,12 +282,12 @@ extract.exe -i my_videos -o frames --image 5 --image-detect --mosaic 4 --extract
 * **Conan:** 2.x (`pip install conan`, then run `conan profile detect --force` once if you do not have a default profile)
 * **Python:** 3.8+
 
-> **First-time build note:** The initial build compiles static FFmpeg 7.1.4 + `libx264` + `libsvtav1` + `libaom-av1` + `ffnvcodec` (`external/ffmpeg`) and a minimal static OpenCV (`with_ffmpeg=False`) into your local Conan cache (~20–60 minutes depending on CPU cores). Every subsequent build reuses the Conan cache and completes in seconds.
+> **First-time build note:** The initial build compiles static FFmpeg 7.1.4 + `libx264` + `libsvtav1` + `libaom-av1` + `ffnvcodec` (`external/ffmpeg`) and a minimal static OpenCV (`with_ffmpeg=False`, `dnn=False`) into your local Conan cache (~20–60 minutes depending on CPU cores). Every subsequent build reuses the Conan cache and completes in seconds.
 
 ### Recommended (`build.py`)
 
 ```bash
-# Build all 5 Release executables
+# Build all 5 Release executables + companion model bundles
 python build.py
 
 # Configure with tests enabled, build, and run the full CTest suite (UT + CT + ST)
@@ -326,13 +338,13 @@ Releases follow a single-branch workflow on `main`:
 
 ```bash
 # Tag an explicit version on main and push main + the annotated tag to GitHub
-python release.py --tag v2.2.0
+python release.py --tag v2.3.0
 
 # Or automatically bump the latest semver tag (patch | minor | major)
 python release.py --bump minor
 ```
 
-Pushing the annotated `v*` tag triggers [`.github/workflows/release.yml`](.github/workflows/release.yml), which builds, runs the `UT`/`CT`/`ST` test suites, verifies standalone static linkage on both **Windows (x64)** and **Linux (x64)**, and publishes `ffmpeg-tools-<tag>-windows-x64.zip`, `ffmpeg-tools-<tag>-linux-x64.tar.gz`, and `SHA256SUMS.txt` to GitHub Releases.
+Pushing the annotated `v*` tag triggers [`.github/workflows/release.yml`](.github/workflows/release.yml), which builds, runs the `UT`/`CT`/`ST` test suites on both **Windows (x64)** and **Linux (x64)**, and publishes `ffmpeg-tools-<tag>-windows-x64.zip`, `ffmpeg-tools-<tag>-linux-x64.tar.gz`, and `SHA256SUMS.txt` to GitHub Releases.
 
 For local packaging or uploading a host archive directly via the GitHub CLI (`gh`), run `python release.py --local`.
 

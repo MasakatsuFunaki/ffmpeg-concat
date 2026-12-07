@@ -1,9 +1,10 @@
 #pragma once
 
-// CropDeduplicator -- decides whether an image crop is visually distinct from
-// previously saved crops using resized normalized cross-correlation.
+// CropDeduplicator -- decides whether an image crop or semantic embedding is
+// distinct from previously saved entries using normalized cross-correlation
+// (for image crops) or unit-length cosine similarity (for 512-D embeddings).
 // Thread-compatible: const methods are safe for concurrent reads when no
-// mutating method (try_add / clear_cache) runs concurrently.
+// mutating method (try_add / try_add_embedding / clear_cache) runs concurrently.
 
 #include <cstddef>
 #include <initializer_list>
@@ -26,7 +27,12 @@ public:
     // and visually distinct (< threshold) from every cached thumbnail.
     [[nodiscard]] bool try_add(const cv::Mat& crop);
 
-    // Clears all cached thumbnails without altering the similarity threshold.
+    // Validates size() == 512 (kSemanticEmbedDim), all-finite values, and
+    // non-zero L2 norm; normalizes to unit length and adds to the embedding
+    // cache iff cosine dot product < threshold against all cached embeddings.
+    [[nodiscard]] bool try_add_embedding(std::span<const float> unit_embedding);
+
+    // Clears all cached thumbnails and embeddings without altering threshold.
     void clear_cache() noexcept;
 
     // True when crop is non-empty and visually distinct from every saved crop.
@@ -40,6 +46,11 @@ public:
 
     // Same visual distinctness check as try_add(), without mutating the cache.
     [[nodiscard]] bool is_unique_against_cached(const cv::Mat& crop) const;
+
+    // Same embedding distinctness check as try_add_embedding(), without mutating
+    // the cache.
+    [[nodiscard]] bool is_embedding_unique_against_cached(
+        std::span<const float> unit_embedding) const;
 
     [[nodiscard]] std::size_t cached_count() const noexcept;
 

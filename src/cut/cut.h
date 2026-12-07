@@ -3,9 +3,15 @@
 #include "common.h"
 
 #include <compare>
+#include <cstdint>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
+
+namespace neural {
+class VisionSuite;
+}  // namespace neural
 
 class CutApp final : public ToolApp {
 protected:
@@ -32,4 +38,15 @@ private:
                                        int blur_strength,
                                        bool sound_off,
                                        double duration_sec);
+
+    [[nodiscard]] static bool run_region_blur(const fs::path& input_file,
+                                              const fs::path& output_file,
+                                              std::span<const Interval> active_windows,
+                                              bool explicit_windows,
+                                              const neural::VisionSuite& vision,
+                                              std::uint8_t class_mask,
+                                              std::string_view target_label,
+                                              int blur_strength,
+                                              bool sound_off,
+                                              double duration_sec);
 };

@@ -1,12 +1,16 @@
 #include "extract/crop_deduplicator.h"
 
+#include "extract/frame_scorer.h"
+
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
 #include <ranges>
+#include <span>
 #include <utility>
 #include <vector>
 
@@ -25,6 +29,9 @@ constexpr double kFlatNormEpsilon = 1e-5;
 constexpr std::size_t kDotUnrollWidth = 4;
 
 static_assert(kThumbnailPixels % kDotUnrollWidth == 0);
+static_assert(kSemanticEmbedDim % kDotUnrollWidth == 0);
+
+using UnitEmbedding = std::array<float, kSemanticEmbedDim>;
 
 struct Thumbnail {
     cv::Mat gray;             // Contiguous 128x64 CV_8UC1 for flat-image fallback.
@@ -129,10 +136,55 @@ struct Thumbnail {
     return (acc0 + acc1) + (acc2 + acc3);
 }
 
+[[nodiscard]] std::optional<UnitEmbedding> normalize_embedding(
+    std::span<const float> raw) noexcept {
+    if (raw.size() != kSemanticEmbedDim) {
+        return std::nullopt;
+    }
+
+    double sum_sq = 0.0;
+    for (const float value : raw) {
+        if (!std::isfinite(value)) {
+            return std::nullopt;
+        }
+        const double dv = static_cast<double>(value);
+        sum_sq += dv * dv;
+    }
+
+    const double norm = std::sqrt(sum_sq);
+    if (!std::isfinite(norm) || !(norm > 0.0)) {
+        return std::nullopt;
+    }
+
+    UnitEmbedding unit{};
+    const double inv_norm = 1.0 / norm;
+    for (std::size_t i = 0; i < kSemanticEmbedDim; ++i) {
+        unit[i] = static_cast<float>(static_cast<double>(raw[i]) * inv_norm);
+    }
+    return unit;
+}
+
+[[nodiscard]] float compute_embedding_cosine(const UnitEmbedding& a,
+                                             const UnitEmbedding& b) noexcept {
+    double acc0 = 0.0;
+    double acc1 = 0.0;
+    double acc2 = 0.0;
+    double acc3 = 0.0;
+
+    for (std::size_t i = 0; i < kSemanticEmbedDim; i += kDotUnrollWidth) {
+        acc0 += static_cast<double>(a[i]) * static_cast<double>(b[i]);
+        acc1 += static_cast<double>(a[i + 1]) * static_cast<double>(b[i + 1]);
+        acc2 += static_cast<double>(a[i + 2]) * static_cast<double>(b[i + 2]);
+        acc3 += static_cast<double>(a[i + 3]) * static_cast<double>(b[i + 3]);
+    }
+    return static_cast<float>((acc0 + acc1) + (acc2 + acc3));
+}
+
 }  // namespace
 
 struct CropDeduplicator::Impl {
     std::vector<Thumbnail> thumbnails;
+    std::vector<UnitEmbedding> embeddings;
 };
 
 CropDeduplicator::CropDeduplicator(double threshold) noexcept
@@ -164,9 +216,33 @@ bool CropDeduplicator::try_add(const cv::Mat& crop) {
     return true;
 }
 
+bool CropDeduplicator::try_add_embedding(std::span<const float> unit_embedding) {
+    const auto candidate = normalize_embedding(unit_embedding);
+    if (!candidate) {
+        return false;
+    }
+
+    const float thresh_f32 = static_cast<float>(threshold_);
+    if (impl_) {
+        const bool duplicate = std::ranges::any_of(
+            impl_->embeddings, [thresh_f32, &candidate](const UnitEmbedding& saved) noexcept {
+                return compute_embedding_cosine(*candidate, saved) >= thresh_f32;
+            });
+        if (duplicate) {
+            return false;
+        }
+    } else {
+        impl_ = std::make_unique<Impl>();
+    }
+
+    impl_->embeddings.push_back(*candidate);
+    return true;
+}
+
 void CropDeduplicator::clear_cache() noexcept {
     if (impl_) {
         impl_->thumbnails.clear();
+        impl_->embeddings.clear();
     }
 }
 
@@ -214,6 +290,26 @@ bool CropDeduplicator::is_unique_against_cached(const cv::Mat& crop) const {
         });
 }
 
+bool CropDeduplicator::is_embedding_unique_against_cached(
+    std::span<const float> unit_embedding) const {
+    const auto candidate = normalize_embedding(unit_embedding);
+    if (!candidate) {
+        return false;
+    }
+    if (!impl_ || impl_->embeddings.empty()) {
+        return true;
+    }
+
+    const float thresh_f32 = static_cast<float>(threshold_);
+    return std::ranges::none_of(
+        impl_->embeddings, [thresh_f32, &candidate](const UnitEmbedding& saved) noexcept {
+            return compute_embedding_cosine(*candidate, saved) >= thresh_f32;
+        });
+}
+
 std::size_t CropDeduplicator::cached_count() const noexcept {
-    return impl_ ? impl_->thumbnails.size() : std::size_t{0};
+    if (!impl_) {
+        return std::size_t{0};
+    }
+    return impl_->thumbnails.size() + impl_->embeddings.size();
 }

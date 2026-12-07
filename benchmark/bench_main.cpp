@@ -333,6 +333,10 @@ BENCHMARK(BM_CropDeduplicator_CheckOne_Cached)
     ->MinTime(0.1);
 
 void BM_FrameScorer_FromDisk(benchmark::State& state) {
+    if (!FrameScorer::is_gpu_available()) {
+        state.SkipWithMessage("NVIDIA GPU (SM >= 8.0) required for StrikeMamba-XL FrameScorer");
+        return;
+    }
     const fs::path video = fixture_path(kMainVideoRel);
     BenchTempDir scratch("scorer_disk");
     const fs::path frame_jpg = scratch.path() / "sample.jpg";
@@ -351,6 +355,10 @@ void BM_FrameScorer_FromDisk(benchmark::State& state) {
 BENCHMARK(BM_FrameScorer_FromDisk)->Unit(benchmark::kMillisecond);
 
 void BM_FrameScorer_InMemory(benchmark::State& state) {
+    if (!FrameScorer::is_gpu_available()) {
+        state.SkipWithMessage("NVIDIA GPU (SM >= 8.0) required for StrikeMamba-XL FrameScorer");
+        return;
+    }
     const fs::path video = fixture_path(kMainVideoRel);
     av::FrameSampler sampler;
     if (!sampler.open(video)) {
@@ -457,6 +465,10 @@ void BM_EquallySpacedExtractor_10Frames(benchmark::State& state) {
 BENCHMARK(BM_EquallySpacedExtractor_10Frames)->Unit(benchmark::kMillisecond)->MinTime(0.2);
 
 void BM_StrikingFrameExtractor_MainVideo(benchmark::State& state) {
+    if (!FrameScorer::is_gpu_available()) {
+        state.SkipWithMessage("NVIDIA GPU (SM >= 8.0) required for StrikeMamba-XL");
+        return;
+    }
     const fs::path video = fixture_path(kMainVideoRel);
     if (!fs::is_regular_file(video)) {
         state.SkipWithError("Missing main video fixture");
